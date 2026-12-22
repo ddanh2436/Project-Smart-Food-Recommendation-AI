@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -36,11 +37,15 @@ import pandas as pd
 import knowledge as kb
 import text_utils as tu
 from config import settings
-from data_store import store
+from data_store import Snapshot, store
 from intent import Intent, parse_intent
 import llm_parser
 
 logger = logging.getLogger(__name__)
+
+# Ranking is CPU-bound Python, so requests doing it side by side only fight for
+# the interpreter: all of them finish later and /health is starved meanwhile.
+_rank_lock = threading.Lock()
 
 # Relevance weights. Name match dominates so that searching a restaurant by
 # name always surfaces it, whatever its rating.
@@ -378,9 +383,9 @@ def _is_open_at(hours: str, minutes_now: int) -> bool:
 
 
 def _relevance(
-    frame: pd.DataFrame, intent: Intent, dish_matched: bool = False
+    frame: pd.DataFrame, intent: Intent, snapshot: Snapshot, dish_matched: bool = False
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Blended relevance for every row.
+    """Blended relevance for every row of ``frame``, a part of ``snapshot``.
 
     Returns ``(total, content, semantic)``. ``content`` excludes the rating and
     proximity priors, so the caller can tell "this row actually matches the
@@ -400,14 +405,11 @@ def _relevance(
     #     projected onto the surviving rows (cheaper than re-vectorizing).
     query_text = intent.search_text
     if query_text:
-        full_frame_size = len(store.frame)
-        tfidf = store.tfidf_scores(query_text)
-        if len(tfidf) == full_frame_size:
-            scores += W_TFIDF * tfidf[positions].astype("float32")
-        semantic = store.semantic_scores(query_text)
-        if len(semantic) == full_frame_size:
-            semantic_part = W_SEMANTIC * semantic[positions].astype("float32")
-            scores += semantic_part
+        tfidf = snapshot.tfidf_scores(query_text)
+        scores += W_TFIDF * tfidf[positions].astype("float32")
+        semantic = snapshot.semantic_scores(query_text)
+        semantic_part = W_SEMANTIC * semantic[positions].astype("float32")
+        scores += semantic_part
 
     # --- name matching, the strongest signal for a named search
     name_query = tu.normalize(intent.raw_query)
@@ -643,10 +645,13 @@ def _names_contain(frame: pd.DataFrame, text: str) -> bool:
     return bool(mask is not None and mask.any())
 
 
-def read_intent(query: str, has_gps: bool = False) -> Intent:
+def read_intent(
+    query: str, has_gps: bool = False, frame: pd.DataFrame | None = None
+) -> Intent:
     """``query`` as search reads it: the rules, checked against the restaurant
     names, then the language model for what they could not read."""
-    frame = store.frame
+    if frame is None:
+        frame = store.frame
     intent = parse_intent(query, has_gps=has_gps)
     if frame.empty:
         return intent
@@ -712,17 +717,40 @@ def search(
     merged with the turns before it. Searched as given; ``query`` is not read.
     """
     store.ensure_fresh()
-    frame = store.frame
+    # One snapshot throughout: a refresh may swap the store's at any moment.
+    snapshot = store.snapshot
+    frame = snapshot.frame
     has_gps = bool(user_gps and len(user_gps) == 2)
     intent_given = intent is not None
     if intent is None:
-        intent = read_intent(query, has_gps)
+        intent = read_intent(query, has_gps, frame)
 
     if frame.empty:
         return SearchResult(intent, frame, 0, [])
 
+    # Not around read_intent, which may wait seconds for the language model.
+    with _rank_lock:
+        return _filter_and_rank(
+            snapshot, query, intent, intent_given, user_gps if has_gps else None,
+            city_filter, limit, candidate_ids, prefs,
+        )
+
+
+def _filter_and_rank(
+    snapshot: Snapshot,
+    query: str,
+    intent: Intent,
+    intent_given: bool,
+    user_gps: list[float] | None,
+    city_filter: str | None,
+    limit: int | None,
+    candidate_ids: list[str] | None,
+    prefs: dict | None,
+) -> SearchResult:
+    frame = snapshot.frame
+    has_gps = user_gps is not None
     working = frame.copy()
-    working["distance_km"] = _distance_column(working, user_gps if has_gps else None)
+    working["distance_km"] = _distance_column(working, user_gps)
     relaxed: list[str] = []
 
     # An explicit candidate list from the caller wins over everything.
@@ -818,7 +846,7 @@ def search(
 
     # --- 2. rank ---------------------------------------------------------
     total_scores, content_scores, semantic_scores = _relevance(
-        working, intent, dish_matched
+        working, intent, snapshot, dish_matched
     )
     total_scores = total_scores + _preference_boost(working, intent, prefs, has_gps)
     working = working.assign(relevance=total_scores)

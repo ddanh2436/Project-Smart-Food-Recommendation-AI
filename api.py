@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -292,6 +293,11 @@ def require_admin(x_admin_token: str = Header(default="")) -> None:
 
 # ==========================================================================
 # Health
+#
+# These two run on the event loop, so they answer whatever else is going on.
+# Every other handler is a plain `def`: FastAPI runs it in a thread, because
+# its work is CPU-bound or waits on the database or the language model, and on
+# the event loop one such request would hold up all the others.
 # ==========================================================================
 def health_payload() -> dict:
     data = store.status()
@@ -332,12 +338,19 @@ async def health() -> dict:
 # ==========================================================================
 # Recommendation
 # ==========================================================================
-def _require_data() -> None:
-    """503 when no restaurant is loaded: "nothing found" would be untrue.
+def _data_ready() -> bool:
+    """Whether there are restaurants to search, loading them if never tried.
 
-    Called after the search, which is what loads the data when it is missing.
+    Asked before a search: data arriving during one would make its empty
+    answer look like "nothing found". Loaded data never goes away again.
     """
-    if not store.is_ready:
+    store.ensure_fresh()
+    return store.is_ready
+
+
+def _require_data(ready: bool) -> None:
+    """503 when no restaurant is loaded: "nothing found" would be untrue."""
+    if not ready:
         raise HTTPException(
             503,
             store.status()["load_error"]
@@ -346,7 +359,8 @@ def _require_data() -> None:
 
 
 @app.post("/recommend", response_model=RecommendResponse)
-async def handle_recommend(request: RecommendRequest) -> dict:
+def handle_recommend(request: RecommendRequest) -> dict:
+    _require_data(_data_ready())
     result = search(
         request.query,
         user_gps=request.user_gps,
@@ -354,7 +368,6 @@ async def handle_recommend(request: RecommendRequest) -> dict:
         limit=request.limit,
         candidate_ids=request.candidate_ids,
     )
-    _require_data()
     return {
         "sort_by": result.sort_by,
         "scores": [row_to_payload(row, result.intent) for _, row in result.rows.iterrows()],
@@ -365,7 +378,7 @@ async def handle_recommend(request: RecommendRequest) -> dict:
 
 
 @app.post("/parse-intent")
-async def handle_parse_intent(request: IntentRequest) -> dict:
+def handle_parse_intent(request: IntentRequest) -> dict:
     """Expose the intent parser on its own, for debugging and for the backend."""
     return parse_intent(request.query, has_gps=request.has_gps).to_dict()
 
@@ -374,11 +387,12 @@ async def handle_parse_intent(request: IntentRequest) -> dict:
 # Chat
 # ==========================================================================
 @app.post("/chat", response_model=ChatResponse)
-async def handle_chat(request: ChatRequest) -> dict:
+def handle_chat(request: ChatRequest) -> dict:
     history = [
         chat_engine.ChatTurn(role=item.role, text=item.text, ids=list(item.ids))
         for item in request.history
     ]
+    ready = _data_ready()
     outcome = chat_engine.respond(
         request.message,
         history=history,
@@ -388,7 +402,7 @@ async def handle_chat(request: ChatRequest) -> dict:
         prefs=request.prefs.model_dump() if request.prefs else None,
     )
     if outcome["kind"] not in {"greeting", "thanks", "help"}:
-        _require_data()
+        _require_data(ready)
     return {
         "reply": outcome["reply"],
         "reply_text": outcome["reply"],  # legacy key
@@ -406,12 +420,12 @@ async def handle_chat(request: ChatRequest) -> dict:
 # Sentiment
 # ==========================================================================
 @app.post("/sentiment", response_model=SentimentResponse)
-async def handle_sentiment(request: SentimentRequest) -> dict:
+def handle_sentiment(request: SentimentRequest) -> dict:
     return analyzer.analyze(request.review)
 
 
 @app.post("/sentiment/batch", response_model=SentimentBatchResponse)
-async def handle_sentiment_batch(request: SentimentBatchRequest) -> dict:
+def handle_sentiment_batch(request: SentimentBatchRequest) -> dict:
     """Classify many reviews in one pass.
 
     The backfill job used to issue one HTTP request per review; this turns a
@@ -421,7 +435,7 @@ async def handle_sentiment_batch(request: SentimentBatchRequest) -> dict:
 
 
 @app.post("/review-insights")
-async def handle_review_insights(request: ReviewInsightRequest) -> dict:
+def handle_review_insights(request: ReviewInsightRequest) -> dict:
     """Aspect-level digest of a restaurant's reviews."""
     return review_insights.summarize_reviews(
         [item.model_dump() for item in request.reviews], lang=request.lang
@@ -432,7 +446,7 @@ async def handle_review_insights(request: ReviewInsightRequest) -> dict:
 # Food photo recognition
 # ==========================================================================
 @app.post("/predict-food")
-async def predict_food(file: UploadFile = File(...)) -> dict:
+def predict_food(file: UploadFile = File(...)) -> dict:
     if not detector.ready:
         detector.load()
     if not detector.ready:
@@ -441,10 +455,10 @@ async def predict_food(file: UploadFile = File(...)) -> dict:
     if file.content_type and not file.content_type.startswith("image/"):
         raise HTTPException(415, f"Expected an image, got {file.content_type}")
 
-    # Read at most one byte past the limit. `await file.read()` loaded the
+    # Read at most one byte past the limit. Reading without one loaded the
     # whole upload first and measured it afterwards, so the size guard below
     # ran only once an arbitrarily large body was already in memory.
-    contents = await file.read(settings.max_upload_bytes + 1)
+    contents = file.file.read(settings.max_upload_bytes + 1)
     if not contents:
         raise HTTPException(400, "Empty upload")
     if len(contents) > settings.max_upload_bytes:
@@ -485,9 +499,9 @@ async def predict_food(file: UploadFile = File(...)) -> dict:
 
 
 @app.post("/search-by-image")
-async def search_by_image(file: UploadFile = File(...)) -> dict:
+def search_by_image(file: UploadFile = File(...)) -> dict:
     """Recognise a dish and return matching restaurants in one round trip."""
-    prediction = await predict_food(file)
+    prediction = predict_food(file)
     dish = prediction.get("food_name")
 
     # Nothing is searched unless a dish is actually being named. Searching on a
@@ -503,8 +517,8 @@ async def search_by_image(file: UploadFile = File(...)) -> dict:
             "suggestions": prediction.get("suggestions", []),
         }
 
+    _require_data(_data_ready())
     result = search(dish, limit=10)
-    _require_data()
     return {
         "detected_food": dish,
         "confidence": prediction.get("confidence"),
@@ -520,8 +534,13 @@ async def search_by_image(file: UploadFile = File(...)) -> dict:
 # ==========================================================================
 # Admin
 # ==========================================================================
+# One pass at a time: a second call would pick the same batch and compute it
+# twice. A caller that timed out and retries waits for its first call instead.
+_aspect_index_lock = threading.Lock()
+
+
 @app.post("/admin/aspect-index", dependencies=[Depends(require_admin)])
-async def admin_aspect_index(
+def admin_aspect_index(
     limit: int = 200, force: bool = False, before: datetime | None = None
 ) -> dict:
     """Precompute the per-aspect review verdicts used for aspect search.
@@ -535,16 +554,17 @@ async def admin_aspect_index(
     ISO time) on every call. `force` recomputes the same first batch on each
     call, so `remaining` never falls.
     """
-    return aspect_index.build(limit=limit, force=force, before=before)
+    with _aspect_index_lock:
+        return aspect_index.build(limit=limit, force=force, before=before)
 
 
 @app.get("/admin/aspect-index", dependencies=[Depends(require_admin)])
-async def admin_aspect_index_status() -> dict:
+def admin_aspect_index_status() -> dict:
     return aspect_index.status()
 
 
 @app.post("/admin/reload", dependencies=[Depends(require_admin)])
-async def admin_reload() -> dict:
+def admin_reload() -> dict:
     """Re-read the restaurant collection and rebuild the search indexes."""
     return store.reload()
 
