@@ -8,12 +8,13 @@ Fixes carried over from the original ``api.py``:
   producing an empty database.
 * ``tfidf_vectorizer`` was only assigned inside the non-empty branch, so an
   empty collection left it ``None`` and every ``/recommend`` call raised.
-  The index is now always built, even over zero rows.
+  With no rows to index every score is now simply zero.
 * the ``rating`` column was assumed to exist; a collection without
   ``diemTrungBinh`` made sorting raise ``KeyError``. Every column the ranker
   touches is now guaranteed present with a sensible default.
 * data was read exactly once at startup, so newly crawled restaurants never
-  appeared. The store now refreshes on a TTL.
+  appeared. The store now refreshes on a TTL, in the background, and keeps
+  serving the previous data until the new one is complete.
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -32,6 +34,13 @@ import text_utils as tu
 from config import BASE_DIR, settings
 
 logger = logging.getLogger(__name__)
+
+# How long after a failed or empty read the collection is tried again.
+RETRY_SECONDS = 60
+
+# Rows encoded per model call. Small, because a search arriving during a
+# refresh waits for the call in progress.
+ENCODE_BATCH = 16
 
 # Mongo field name -> the name used everywhere in this service.
 FIELD_RENAMES = {
@@ -179,75 +188,196 @@ def _tags_to_text(value) -> str:
     return str(value)
 
 
+def rescale_cosine(
+    cosine: np.ndarray, span: tuple[float, float] | None
+) -> np.ndarray:
+    """Spread ``span`` over 0..1, so search.py's weights fit any model."""
+    if span is None:
+        return cosine
+    low, high = span
+    return np.clip((cosine - low) / (high - low), 0.0, 1.0)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """One load of the collection with the indexes built from it.
+
+    Never modified once built. A search holds on to one, so its scores line up
+    with its rows even when a refresh finishes half way through.
+    """
+
+    frame: pd.DataFrame
+    # Turns texts into vectors with the model that made ``embeddings``.
+    encode: Callable[[list[str]], np.ndarray]
+    loaded_at: float = 0.0
+    vectorizer: TfidfVectorizer | None = None
+    tfidf_matrix: Any = None
+    embeddings: np.ndarray | None = None
+    embedding_error: str | None = None
+
+    def tfidf_scores(self, query: str) -> np.ndarray:
+        """Cosine similarity of ``query`` against every row."""
+        if self.vectorizer is None or self.tfidf_matrix is None:
+            return np.zeros(len(self.frame), dtype="float32")
+        try:
+            from sklearn.metrics.pairwise import cosine_similarity
+
+            vector = self.vectorizer.transform([tu.normalize(query)])
+            return cosine_similarity(vector, self.tfidf_matrix).ravel()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TF-IDF scoring failed: %s", exc)
+            return np.zeros(len(self.frame), dtype="float32")
+
+    def semantic_scores(self, query: str) -> np.ndarray:
+        """Similarity in embedding space, or zeros when unavailable."""
+        if self.embeddings is None:
+            return np.zeros(len(self.frame), dtype="float32")
+        try:
+            vector = self.encode([settings.embedding_query_prefix + query])
+            # Both sides are L2-normalized, so a dot product is the cosine.
+            cosine = (self.embeddings @ vector[0]).ravel()
+            return rescale_cosine(cosine, settings.embedding_cosine_range)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Semantic scoring failed: %s", exc)
+            return np.zeros(len(self.frame), dtype="float32")
+
+
 class RestaurantStore:
-    """Thread-safe snapshot of the restaurant collection plus its indexes."""
+    """Thread-safe holder of the current snapshot of the collection."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._frame: pd.DataFrame = _empty_frame()
-        self._vectorizer: TfidfVectorizer | None = None
-        self._tfidf_matrix = None
-        self._embedder = None
-        self._embeddings: np.ndarray | None = None
-        self._loaded_at: float = 0.0
+        # Guards the snapshot, its error and the time of the last attempt. Only
+        # held to read or swap them, so /health never waits for a refresh.
+        self._lock = threading.Lock()
         self._load_error: str | None = None
-        self._embedding_error: str | None = None
+        self._attempted_at: float = 0.0
+        self._embedder = None
+        self._snapshot = self._build(_empty_frame(), loaded_at=0.0)
+        # Held for a whole refresh, so there is never more than one.
+        self._refresh_lock = threading.Lock()
+        self._encode_lock = threading.Lock()
 
     # ---------------------------------------------------------------- state
     @property
-    def frame(self) -> pd.DataFrame:
+    def snapshot(self) -> Snapshot:
+        """The data being served. Take it once and use it throughout when the
+        rows and the scores have to match."""
         with self._lock:
-            return self._frame
+            return self._snapshot
+
+    @property
+    def frame(self) -> pd.DataFrame:
+        return self.snapshot.frame
 
     @property
     def is_ready(self) -> bool:
-        with self._lock:
-            return not self._frame.empty
+        return not self.frame.empty
 
     @property
     def semantic_ready(self) -> bool:
-        with self._lock:
-            return self._embeddings is not None and len(self._embeddings) > 0
+        return self.snapshot.embeddings is not None
+
+    def tfidf_scores(self, query: str) -> np.ndarray:
+        return self.snapshot.tfidf_scores(query)
+
+    def semantic_scores(self, query: str) -> np.ndarray:
+        return self.snapshot.semantic_scores(query)
 
     def status(self) -> dict:
         with self._lock:
-            return {
-                "restaurants": int(len(self._frame)),
-                "loaded_at": self._loaded_at,
-                "age_seconds": (
-                    round(time.time() - self._loaded_at, 1)
-                    if self._loaded_at else None
-                ),
-                "tfidf_ready": self._tfidf_matrix is not None,
-                "semantic_ready": self.semantic_ready,
-                "load_error": self._load_error,
-                "embedding_error": self._embedding_error,
-            }
+            snapshot, load_error = self._snapshot, self._load_error
+        return {
+            "restaurants": int(len(snapshot.frame)),
+            "loaded_at": snapshot.loaded_at,
+            "age_seconds": (
+                round(time.time() - snapshot.loaded_at, 1)
+                if snapshot.loaded_at else None
+            ),
+            "tfidf_ready": snapshot.tfidf_matrix is not None,
+            "semantic_ready": snapshot.embeddings is not None,
+            "load_error": load_error,
+            "embedding_error": snapshot.embedding_error,
+        }
 
     # ----------------------------------------------------------- refreshing
-    def ensure_fresh(self) -> None:
-        """Reload if the snapshot is older than the configured TTL."""
+    def _is_due(self) -> bool:
         with self._lock:
-            age = time.time() - self._loaded_at
-            stale = self._loaded_at == 0 or age > settings.data_refresh_seconds
-        if stale:
-            self.reload()
+            if self._load_error or self._snapshot.frame.empty:
+                return time.time() - self._attempted_at >= RETRY_SECONDS
+            return time.time() - self._snapshot.loaded_at > settings.data_refresh_seconds
+
+    def ensure_fresh(self) -> None:
+        """Start a refresh when one is due, without waiting for it.
+
+        Only the very first load is waited for: there is nothing to serve yet.
+        """
+        if not self._is_due():
+            return
+        if not self._attempted_at:
+            self._refresh_if_due()
+        elif not self._refresh_lock.locked():
+            threading.Thread(
+                target=self._refresh_if_due, name="store-refresh", daemon=True
+            ).start()
+
+    def _refresh_if_due(self) -> None:
+        with self._refresh_lock:
+            # Asked again: another caller may have refreshed during the wait.
+            if self._is_due():
+                self._refresh()
 
     def reload(self) -> dict:
-        """Read the collection and rebuild both indexes."""
-        frame, error = self._fetch()
+        """Read the collection and rebuild both indexes before returning.
+
+        Waits for a refresh already running, then still reads again: that one
+        may have started before the change the caller wants to see.
+        """
+        with self._refresh_lock:
+            self._refresh()
+        return self.status()
+
+    def _refresh(self) -> None:
+        """Build a new snapshot and swap it in. Needs ``_refresh_lock``.
+
+        A failed or empty read keeps the snapshot already being served: an
+        outage of the database must not empty the search as well.
+        """
+        current = snapshot = self.snapshot
+        try:
+            frame, error = self._fetch()
+            if not error and not frame.empty:
+                snapshot = self._build(frame, loaded_at=time.time())
+            elif not error and not current.frame.empty:
+                error = (
+                    f"Collection {settings.db_name}.{settings.collection_name} "
+                    "is empty; still serving the previous data"
+                )
+        except Exception as exc:  # noqa: BLE001 - surfaced via /health
+            error = f"Restaurant reload failed: {exc}"
+            logger.exception(error)
+
         with self._lock:
-            self._frame = frame
+            self._snapshot = snapshot
             self._load_error = error
-            self._loaded_at = time.time()
-            self._build_tfidf()
-            self._build_embeddings()
-        status = self.status()
+            self._attempted_at = time.time()
         logger.info(
-            "Store reloaded: %s restaurants (tfidf=%s, semantic=%s)",
-            status["restaurants"], status["tfidf_ready"], status["semantic_ready"],
+            "Store %s: %s restaurants (tfidf=%s, semantic=%s)",
+            "kept" if snapshot is current else "reloaded", len(snapshot.frame),
+            snapshot.tfidf_matrix is not None, snapshot.embeddings is not None,
         )
-        return status
+
+    def _build(self, frame: pd.DataFrame, loaded_at: float) -> Snapshot:
+        vectorizer, tfidf_matrix = self._build_tfidf(frame)
+        embeddings, embedding_error = self._build_embeddings(frame)
+        return Snapshot(
+            frame=frame,
+            encode=self._encode,
+            loaded_at=loaded_at,
+            vectorizer=vectorizer,
+            tfidf_matrix=tfidf_matrix,
+            embeddings=embeddings,
+            embedding_error=embedding_error,
+        )
 
     def _fetch(self) -> tuple[pd.DataFrame, str | None]:
         if not settings.mongo_uri:
@@ -262,16 +392,18 @@ class RestaurantStore:
         try:
             from pymongo import MongoClient
 
-            client = MongoClient(
+            # Closed on failure too: an outage is retried every minute, and an
+            # open client keeps its monitoring threads.
+            with MongoClient(
                 settings.mongo_uri,
                 serverSelectionTimeoutMS=10_000,
                 connectTimeoutMS=10_000,
-            )
-            database = client[settings.db_name]
-            documents = list(database[settings.collection_name].find({}))
-            # No second pass over the reviews collection: `reviewCount` is
-            # already on each restaurant document, maintained by the backend.
-            client.close()
+            ) as client:
+                # No second pass over the reviews collection: `reviewCount` is
+                # already on each restaurant document, maintained by the backend.
+                documents = list(
+                    client[settings.db_name][settings.collection_name].find({})
+                )
         except Exception as exc:  # noqa: BLE001 - surfaced via /health
             message = f"MongoDB read failed: {exc}"
             logger.exception(message)
@@ -370,54 +502,32 @@ class RestaurantStore:
         return frame.reset_index(drop=True)
 
     # --------------------------------------------------------------- TF-IDF
-    def _build_tfidf(self) -> None:
-        """Always build, even over zero rows, so callers never see ``None``."""
-        corpus = (
-            self._frame["search_blob"].tolist()
-            if "search_blob" in self._frame.columns else []
-        )
+    def _build_tfidf(self, frame: pd.DataFrame) -> tuple[TfidfVectorizer | None, Any]:
+        """The fitted vectorizer and its matrix, or ``None`` for both."""
+        corpus = frame["search_blob"].tolist() if "search_blob" in frame.columns else []
+        if not any(text.strip() for text in corpus):
+            return None, None
         try:
             # char_wb n-grams tolerate the misspellings and missing diacritics
             # that dominate real queries ("bun bo" vs "bún bò").
-            self._vectorizer = TfidfVectorizer(
+            vectorizer = TfidfVectorizer(
                 analyzer="char_wb",
                 ngram_range=(2, 4),
                 min_df=1,
                 sublinear_tf=True,
             )
-            if corpus and any(text.strip() for text in corpus):
-                self._tfidf_matrix = self._vectorizer.fit_transform(corpus)
-            else:
-                self._vectorizer.fit([" "])
-                self._tfidf_matrix = None
+            return vectorizer, vectorizer.fit_transform(corpus)
         except Exception as exc:  # noqa: BLE001
             logger.exception("TF-IDF build failed: %s", exc)
-            self._vectorizer = None
-            self._tfidf_matrix = None
-
-    def tfidf_scores(self, query: str) -> np.ndarray:
-        """Cosine similarity of ``query`` against every row."""
-        with self._lock:
-            if self._vectorizer is None or self._tfidf_matrix is None:
-                return np.zeros(len(self._frame), dtype="float32")
-            try:
-                from sklearn.metrics.pairwise import cosine_similarity
-
-                vector = self._vectorizer.transform([tu.normalize(query)])
-                return cosine_similarity(vector, self._tfidf_matrix).ravel()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("TF-IDF scoring failed: %s", exc)
-                return np.zeros(len(self._frame), dtype="float32")
+            return None, None
 
     # ------------------------------------------------------------ embedding
-    def _build_embeddings(self) -> None:
+    def _build_embeddings(self, frame: pd.DataFrame) -> tuple[np.ndarray | None, str | None]:
+        """The row vectors, or ``None`` and the reason there are none."""
         if not settings.enable_semantic_search:
-            self._embeddings = None
-            self._embedding_error = "disabled by ENABLE_SEMANTIC_SEARCH"
-            return
-        if self._frame.empty:
-            self._embeddings = None
-            return
+            return None, "disabled by ENABLE_SEMANTIC_SEARCH"
+        if frame.empty:
+            return None, None
 
         try:
             if self._embedder is None:
@@ -431,14 +541,23 @@ class RestaurantStore:
 
             texts = [
                 settings.embedding_passage_prefix + f"{name}. {tags}".strip(". ")
-                for name, tags in zip(self._frame["name"], self._frame["tags"])
+                for name, tags in zip(frame["name"], frame["tags"])
             ]
-            self._embeddings = self._encode_cached(texts)
-            self._embedding_error = None
+            return self._encode_cached(texts), None
         except Exception as exc:  # noqa: BLE001 - optional feature
             logger.warning("Semantic index unavailable, using TF-IDF only: %s", exc)
-            self._embeddings = None
-            self._embedding_error = str(exc)
+            return None, str(exc)
+
+    def _encode(self, texts: list[str]) -> np.ndarray:
+        # The tokenizer inside is not thread-safe ("Already borrowed").
+        with self._encode_lock:
+            return self._embedder.encode(
+                texts,
+                batch_size=ENCODE_BATCH,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ).astype("float32")
 
     def _encode_cached(self, texts: list[str]) -> np.ndarray:
         """Encode only the rows whose text is not already in the cache file.
@@ -459,17 +578,18 @@ class RestaurantStore:
         except Exception as exc:  # noqa: BLE001 - a bad cache is just a miss
             logger.warning("Ignoring embedding cache %s: %s", path, exc)
 
-        missing = sorted({text for text in texts if text not in cached})
+        # Longest first, so a batch holds similar lengths and pads little.
+        missing = sorted(
+            {text for text in texts if text not in cached}, key=lambda t: (-len(t), t)
+        )
         if missing:
             logger.info("Encoding %d of %d rows", len(missing), len(texts))
-            vectors = self._embedder.encode(
-                missing,
-                batch_size=64,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            ).astype("float32")
-            cached.update(zip(missing, vectors))
+            for start in range(0, len(missing), ENCODE_BATCH):
+                batch = missing[start : start + ENCODE_BATCH]
+                cached.update(zip(batch, self._encode(batch)))
+                # A full encode takes minutes: give a search waiting for the
+                # model its turn, which releasing the lock alone does not.
+                time.sleep(0.01)
             keep = sorted(set(texts))
             try:
                 np.savez(
@@ -481,24 +601,6 @@ class RestaurantStore:
             except OSError as exc:  # read-only disk: still serve from memory
                 logger.warning("Could not write embedding cache: %s", exc)
         return np.stack([cached[text] for text in texts]).astype("float32")
-
-    def semantic_scores(self, query: str) -> np.ndarray:
-        """Cosine similarity in embedding space, or zeros when unavailable."""
-        with self._lock:
-            if self._embedder is None or self._embeddings is None:
-                return np.zeros(len(self._frame), dtype="float32")
-            try:
-                vector = self._embedder.encode(
-                    [settings.embedding_query_prefix + query],
-                    convert_to_numpy=True,
-                    normalize_embeddings=True,
-                    show_progress_bar=False,
-                ).astype("float32")
-                # Both sides are L2-normalized, so a dot product is the cosine.
-                return (self._embeddings @ vector[0]).ravel()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Semantic scoring failed: %s", exc)
-                return np.zeros(len(self._frame), dtype="float32")
 
 
 store = RestaurantStore()

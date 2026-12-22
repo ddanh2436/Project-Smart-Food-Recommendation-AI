@@ -48,23 +48,42 @@ SORT_RATING_CUES = [
 ]
 
 # --------------------------------------------------------------------------
-# Negation. A cue applies to the phrase that follows it, within a window,
-# because Vietnamese negation is prefixed: "không ăn được hải sản".
+# Negation. A cue applies to the item that follows it, because Vietnamese
+# negation is prefixed: "không ăn được hải sản". It ends with that item, since
+# people type without commas: "không cay phở quận 1" still asks for phở.
 # --------------------------------------------------------------------------
 NEGATION_CUES = [
     "không thích", "không ăn được", "không ăn", "không muốn", "không có",
     "chẳng thích", "đừng", "ngoại trừ", "ngoài trừ", "trừ", "không",
-    "no ", "without ", "except ", "not ",
+    "no", "without", "except", "not",
 ]
-NEGATION_WINDOW = 28  # characters after the cue that the negation covers
+# These introduce a list, so a bare comma does not end them: "trừ hải sản, ốc".
+EXCEPT_CUES = {"ngoại trừ", "ngoài trừ", "trừ", "except"}
+# Words that start with a cue and negate nothing the user could be served.
+NOT_NEGATION = ["không biết", "không rõ", "không phải nghĩ", "không gian", "không khí"]
+
+# Straight after a cue these belong to it ("không muốn ăn hải sản"); anywhere
+# later they open a new wish ("không cay và muốn ăn phở").
+_WISH = r"muốn|tìm|thèm|nên|want|looking for"
+_NEGATION_RE = re.compile(
+    rf"(?<!\w)(?!(?:{'|'.join(NOT_NEGATION)})(?!\w))"
+    r"(?!không quá \d)"  # "không quá 100k" is a ceiling
+    rf"({'|'.join(sorted(NEGATION_CUES, key=len, reverse=True))})(?!\w)"
+    # "có phở không hay bún", "có phở không nhỉ": a question, not a negation.
+    r"(?!\s+(?:hay(?! ăn)|hoặc|và|nhỉ|ạ|vậy|bạn|hả)(?!\w))"
+    rf"(?:\s+(?:{_WISH}|ăn|hề|có|còn|cần|phải)(?!\w))*",
+    re.IGNORECASE,
+)
 
 # --------------------------------------------------------------------------
 # Price constraints.
 # --------------------------------------------------------------------------
-_AMOUNT = r"(\d+(?:[.,]\d+)*)\s*(k|nghìn|ngàn|tr|triệu|đồng|đ|vnd)?"
+_AMOUNT = rf"{tu.PRICE_AMOUNT}(?!\w)"  # three groups: number, unit, tail
+_TO = r"\s*(?:-|–|đến|tới|to)\s*"
+_PEOPLE = r"(?:người|khách|bạn|đứa|pax|people|persons?)"
 
 _PRICE_RANGE_RE = re.compile(
-    rf"(?:từ|khoảng|tầm|between)?\s*{_AMOUNT}\s*(?:-|–|đến|tới|to)\s*{_AMOUNT}",
+    rf"(?:từ|khoảng|tầm|between)?\s*{_AMOUNT}{_TO}{_AMOUNT}",
     re.IGNORECASE,
 )
 _PRICE_MAX_RE = re.compile(
@@ -76,9 +95,11 @@ _PRICE_MIN_RE = re.compile(
     re.IGNORECASE,
 )
 # "lẩu 150k/người", "100k một người": a budget per head, read as a ceiling.
-# No cue word precedes it, so none of the rules above saw it.
+# No cue word precedes it, so none of the rules above saw it. "1 người" counts
+# only after a unit, so "11 người" is not 1k for one person.
 _PRICE_PER_HEAD_RE = re.compile(
-    rf"{_AMOUNT}\s*(?:/|một|mỗi|1)\s*(?:người|khách|suất|pax|person|head)",
+    rf"{_AMOUNT}(?:\s*(?:/\s*1?|một|mỗi)|(?<=[^\d\s])\s+1)\s*"
+    r"(?:người|khách|suất|pax|person|head)",
     re.IGNORECASE,
 )
 _PRICE_ABOUT_RE = re.compile(
@@ -86,16 +107,43 @@ _PRICE_ABOUT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Numbers that are not money: districts and wards, then counted things and
+# times ("4-5 người", "7h30 - 9h", "30 phút"). Hidden from the rules above.
+_PLACE_NUMBER_RE = re.compile(
+    r"(?<!\w)(?:quận|phường|district|q|p)\.?\s*\d+", re.IGNORECASE
+)
+_COUNT_NUMBER_RE = re.compile(
+    rf"\d+(?:[.,]\d+)?(?:{_TO}\d+(?:[.,]\d+)?)?"
+    rf"(?::\d+|\s*(?:{_PEOPLE}|h\d*|giờ|phút|tiếng|sao|điểm|stars?)(?!\w))",
+    re.IGNORECASE,
+)
+# "dưới 2km", "trong bán kính 3 km": a request for somewhere close.
+_DISTANCE_RE = re.compile(
+    r"(?<!\w)(?:(?:trong|phạm vi|bán kính|vòng|cách|đây|tôi|từ|khoảng|tầm|dưới"
+    r"|không quá|tối đa|ít hơn|within|under|below|less than)\s*)*"
+    rf"(?<![\d.,])(?<!quận )(?<!q)\d+(?:[.,]\d+)?(?:{_TO}\d+(?:[.,]\d+)?)?"
+    r"\s*(?:km|cây số|mét|m)(?!\w)",
+    re.IGNORECASE,
+)
+# "quận 1 - 3" names two districts. Not "quận 1 - 50k" or "quận 1 - 4 người".
+_DISTRICT_PAIR_RE = re.compile(
+    r"(?<!\w)(?:quận|q)\.?\s*(\d{1,2})\s*(?:-|–|và|hoặc|hay|đến|tới)\s*"
+    rf"(1[0-2]|[1-9])(?![\w/]|[.,]\d)"
+    rf"(?!\s*(?:k|nghìn|ngàn|trăm|tr|triệu|đ|{_PEOPLE}|h|giờ|sao|điểm|trở lên)(?!\w))",
+    re.IGNORECASE,
+)
+
 # --------------------------------------------------------------------------
 # Rating and party size.
 # --------------------------------------------------------------------------
 _RATING_RE = re.compile(
-    r"(?:trên|hơn|từ|above|over)?\s*(\d(?:[.,]\d)?)\s*"
-    r"(?:điểm|sao|\/10|trở lên|\+)",
+    r"(?:trên|hơn|từ|above|over)?\s*(?<![\d.,])(\d(?:[.,]\d)?)"
+    rf"(?:{_TO}\d(?:[.,]\d)?)?\s*"
+    r"(?:(?:điểm|(sao|stars?)|\/10)(?!\w)(?:\s*(?:trở lên|\+))?|trở lên|\+)",
     re.IGNORECASE,
 )
 _PARTY_RE = re.compile(
-    r"(\d+)\s*(?:người|khách|bạn|đứa|người ăn|pax|people|persons?)",
+    rf"(?:(?:từ|ít nhất|tối đa)\s*)?(\d+)(?:{_TO}(\d+))?\s*{_PEOPLE}(?!\w)",
     re.IGNORECASE,
 )
 _OPEN_NOW_CUES = [
@@ -123,7 +171,7 @@ ASPECT_CUES: dict[str, list[str]] = {
     ],
     "service": [
         "phục vụ tốt", "phục vụ nhanh", "phục vụ nhiệt tình", "nhân viên thân thiện",
-        "phục vụ chu đáo", "thái độ tốt", "good service", "friendly staff",
+        "phục vụ chu đáo", "thái độ tốt", "friendly staff",
     ],
     "parking": [
         "chỗ đậu xe ô tô", "chỗ để ô tô", "chỗ đỗ ô tô",
@@ -132,13 +180,13 @@ ASPECT_CUES: dict[str, list[str]] = {
     ],
     "space": [
         "không gian đẹp", "không gian thoáng", "view đẹp", "quán đẹp",
-        "decor đẹp", "yên tĩnh", "nice space", "good view",
+        "decor đẹp", "yên tĩnh", "nice space",
     ],
     "food": [
-        "đồ ăn ngon", "món ăn ngon", "đồ ăn tươi", "nấu ngon", "tasty food",
+        "đồ ăn ngon", "món ăn ngon", "đồ ăn tươi", "nấu ngon",
     ],
     "price": [
-        "giá hợp lý", "giá tốt", "đáng tiền", "giá mềm", "good value",
+        "giá hợp lý", "giá tốt", "đáng tiền", "giá mềm",
     ],
 }
 
@@ -175,10 +223,55 @@ ASPECT_CUES_SORTED = sorted(
     reverse=True,
 )
 
+# What one negation covers: the longest known phrase after the cue, else one
+# unknown word ("không hành bún bò" rejects "hành"), past words that name
+# nothing by themselves. Items joined by a conjunction are covered too.
+_NEW_CLAUSE = rf"{_WISH}|nhưng|mà|chỉ|thì|cho (?:mình|tôi|em|tớ)|but|just"
+_POSITIVE_START = rf"{_NEW_CLAUSE}|ăn|cần|có|ở|tại|gần|giá|dưới|quán"
+_KNOWN_ITEM = "|".join(
+    re.escape(phrase)
+    for phrase in sorted(
+        kb.CANDIDATE_TAGS
+        + [cue for cue, _ in kb.CONCEPT_CUES_SORTED + ASPECT_CUES_SORTED]
+        # Fixed pairs whose second half is a tag of its own.
+        + ["mắm tôm", "bia rượu", "rượu bia"],
+        key=len,
+        reverse=True,
+    )
+)
+_ITEM_FILLER = (
+    "ăn|uống|được|thích|đồ|món|thức|thịt|có|còn|quá|nhiều|các|những|mấy|loại|kiểu"
+    "|quán|chỗ|gì|nào|bị|hợp|thể|dám|quen|hay"
+    "|too|very|so|any|some|a|the|to|eat|like|have"
+)
+_ITEM = (
+    rf"(?:(?!(?:{_KNOWN_ITEM})(?!\w))(?:{_ITEM_FILLER})\s+)*"
+    rf"(?:(?:{_KNOWN_ITEM})(?!\w)|\w+)"
+)
+_AND = r"(?:và|hoặc|hay|or|and)\s+"
+
+
+def _denied_items(separator: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"\s+(?!(?:{_NEW_CLAUSE})(?!\w)){_ITEM}"
+        rf"(?:{separator}(?!(?:{_POSITIVE_START})(?!\w)){_ITEM})*",
+        re.IGNORECASE,
+    )
+
+
+_DENIED_RE = _denied_items(rf"\s+{_AND}")
+_DENIED_LIST_RE = _denied_items(rf"(?:\s+{_AND}|\s*,\s*(?:{_AND})?)")
+
 # One-syllable cuisine tags that are also ordinary word endings ("gợi ý",
 # "thẩm mỹ", "lo âu"), and the words that make them a cuisine.
 CUISINE_WORDS = {"ý", "mỹ", "âu"}
 CUISINE_LEADS = "món|đồ|ẩm thực|kiểu|nhà hàng|quán|cơm|mì|mỳ|bánh|đồ ăn|món ăn|phong cách"
+# "gợi ý" is not Italian food, nor "thẩm mỹ" American: these one-syllable
+# cuisines count only after a word that makes them one.
+CUISINE_PATTERNS = {
+    tag: re.compile(rf"(?<!\w)(?:{CUISINE_LEADS})\s+{tag}(?!\w)", re.IGNORECASE)
+    for tag in CUISINE_WORDS
+}
 
 STOPWORDS = [
     # Vietnamese
@@ -188,7 +281,7 @@ STOPWORDS = [
     "tôi", "mình", "tớ", "em", "anh", "chị", "bạn", "cho", "với", "và",
     "ở", "tại", "vùng", "gần", "đồ", "món", "loại", "kiểu",
     "gì", "nào", "đó", "này", "thì", "là", "có", "được", "hơi", "khá",
-    "mà", "nhưng", "nhé", "nha", "ạ", "đi", "cái", "chút", "còn",
+    "mà", "nhưng", "chỉ", "thèm", "nhé", "nha", "ạ", "đi", "cái", "chút", "còn",
     "gợi ý", "một vài", "vài", "mấy", "buổi", "bữa", "hôm nay", "nay", "hãy",
     "giá", "mức giá", "điểm", "sao", "người", "phần", "suất",
     "nhất", "rất", "lắm", "quá", "hơn", "trên", "dưới", "khoảng", "tầm",
@@ -197,20 +290,22 @@ STOPWORDS = [
     "search", "want", "need", "like", "looking", "for", "some", "any",
     "give", "show", "me", "please", "the", "a", "an", "in", "at", "on",
     "near", "with", "and", "or", "of", "to", "is", "are", "best", "good",
+    "but", "just",
 ]
 
+# Everything to drop from the leftover text, longest first.
+_NOISE_SORTED = sorted(
+    SORT_DISTANCE_CUES + SORT_PRICE_CUES + SORT_RATING_CUES
+    + NEGATION_CUES + NOT_NEGATION + _OPEN_NOW_CUES + STOPWORDS,
+    key=len,
+    reverse=True,
+)
+# Leftover amounts ("100k", "200 nghìn") and bare numbers.
+_LEFTOVER_AMOUNT_RE = re.compile(rf"(?<!\w){_AMOUNT}", re.IGNORECASE)
 
-def _to_vnd(number: str, unit: str | None) -> float:
-    digits = number.replace(".", "").replace(",", "")
-    try:
-        amount = float(digits)
-    except ValueError:
-        return 0.0
-    unit = (unit or "").lower()
-    if unit in {"k", "nghìn", "ngàn"}:
-        return amount * 1_000
-    if unit in {"tr", "triệu"}:
-        return amount * 1_000_000
+
+def _to_vnd(number: str, unit: str | None, tail: str | None = None) -> float:
+    amount = tu.price_token_to_vnd(number, unit, tail)
     # No unit: a small bare number in a food query means thousands.
     return amount * 1_000 if amount < 1_000 else amount
 
@@ -321,44 +416,48 @@ class Intent:
 def _negated_spans(text: str) -> list[tuple[int, int]]:
     """Character ranges that a negation cue applies to."""
     spans: list[tuple[int, int]] = []
-    for cue in NEGATION_CUES:
-        for match in re.finditer(rf"(?<!\w){re.escape(cue)}", text, re.IGNORECASE):
-            start = match.end()
-            spans.append((start, min(len(text), start + NEGATION_WINDOW)))
+    for match in _NEGATION_RE.finditer(text):
+        listing = match.group(1) in EXCEPT_CUES
+        denied = (_DENIED_LIST_RE if listing else _DENIED_RE).match(text, match.end())
+        if denied:
+            # From just inside the cue, so "không ăn vặt" negates "ăn vặt".
+            spans.append((match.start() + 1, denied.end()))
     return spans
 
 
-def _is_negated(text: str, phrase: str, spans: list[tuple[int, int]]) -> bool:
-    if not spans:
-        return False
-    for match in re.finditer(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, re.I):
-        for start, end in spans:
-            if start <= match.start() < end:
-                return True
-    return False
+def _is_negated(
+    text: str, pattern: re.Pattern[str], spans: list[tuple[int, int]]
+) -> bool:
+    return any(
+        start <= match.start() < end
+        for match in (pattern.finditer(text) if spans else ())
+        for start, end in spans
+    )
+
+
+def _blank(pattern: re.Pattern[str], text: str, fill: str = " ") -> str:
+    """Hide every match without moving the rest, so positions stay valid."""
+    return pattern.sub(lambda match: fill * len(match.group()), text)
 
 
 def _wants_nearby(text: str) -> bool:
     """Whether the query asks for somewhere close by."""
-    return any(
-        re.search(rf"(?<!\w){re.escape(cue)}(?!\w)", text, re.I)
-        for cue in SORT_DISTANCE_CUES
-    )
+    return any(tu.phrase_regex(cue).search(text) for cue in SORT_DISTANCE_CUES)
 
 
 def _detect_sort(text: str, has_gps: bool) -> str:
     """Pick a ranking criterion from explicit cues in the query."""
     for cue in sorted(SORT_DISTANCE_CUES, key=len, reverse=True):
-        if re.search(rf"(?<!\w){re.escape(cue)}(?!\w)", text, re.I):
+        if tu.phrase_regex(cue).search(text):
             # "gần" can only order results when coordinates are available;
             # `wants_nearby` records the request either way so the caller can
             # ask for a location instead of quietly ignoring it.
             return "distance" if has_gps else "relevance"
     for cue in sorted(SORT_PRICE_CUES, key=len, reverse=True):
-        if re.search(rf"(?<!\w){re.escape(cue)}(?!\w)", text, re.I):
+        if tu.phrase_regex(cue).search(text):
             return "price"
     for cue in sorted(SORT_RATING_CUES, key=len, reverse=True):
-        if re.search(rf"(?<!\w){re.escape(cue)}(?!\w)", text, re.I):
+        if tu.phrase_regex(cue).search(text):
             return "rating"
     return "relevance"
 
@@ -369,30 +468,39 @@ def _parse_price(text: str) -> tuple[float | None, float | None, str]:
     Returning the remainder matters: without it the matched words ("dưới
     100k") leak into ``free_text`` and pollute the similarity search.
     """
-    match = _PRICE_RANGE_RE.search(text)
+    # Matched on copies of the same length, so a match still cuts ``text``. The
+    # per-head rule reads "1 người" itself, so it only skips place numbers.
+    per_head = _blank(_PLACE_NUMBER_RE, text, "#")
+    prices = _blank(_COUNT_NUMBER_RE, per_head, "#")
+
+    match = _PRICE_RANGE_RE.search(prices)
     if match:
-        low = _to_vnd(match.group(1), match.group(2))
-        high = _to_vnd(match.group(3), match.group(4))
+        low = _to_vnd(*match.group(1, 2, 3))
+        high = _to_vnd(*match.group(4, 5, 6))
+        if match.group(2) is None and low < high:
+            # "2-3 trăm": the unit is said once, for both ends.
+            shared = _to_vnd(match.group(1), match.group(5))
+            low = shared if shared < high else low
         if low and high:
             return (min(low, high), max(low, high), _cut(text, match))
 
-    for pattern in (_PRICE_MAX_RE, _PRICE_PER_HEAD_RE):
-        match = pattern.search(text)
+    for pattern, source in ((_PRICE_MAX_RE, prices), (_PRICE_PER_HEAD_RE, per_head)):
+        match = pattern.search(source)
         if match:
-            value = _to_vnd(match.group(1), match.group(2))
+            value = _to_vnd(*match.groups())
             if value:
                 return (None, value, _cut(text, match))
 
-    match = _PRICE_ABOUT_RE.search(text)
+    match = _PRICE_ABOUT_RE.search(prices)
     if match:
-        target = _to_vnd(match.group(1), match.group(2))
+        target = _to_vnd(*match.groups())
         if target:
             # "khoảng 100k" -> accept +/- 40%.
             return (target * 0.6, target * 1.4, _cut(text, match))
 
-    match = _PRICE_MIN_RE.search(text)
+    match = _PRICE_MIN_RE.search(prices)
     if match:
-        value = _to_vnd(match.group(1), match.group(2))
+        value = _to_vnd(*match.groups())
         if value:
             return (value, None, _cut(text, match))
 
@@ -405,11 +513,16 @@ def _parse_rating(text: str) -> tuple[float | None, str]:
     Runs *before* price parsing: "trên 8 điểm" is a rating floor, but
     ``_PRICE_MIN_RE`` would otherwise read the same "trên 8" as 8,000 VND.
     """
-    for match in _RATING_RE.finditer(text):
+    # "quận 1 - 4 sao" is a district and a rating, not "1 to 4 stars".
+    for match in _RATING_RE.finditer(_blank(_PLACE_NUMBER_RE, text, "#")):
         try:
             value = float(match.group(1).replace(",", "."))
         except ValueError:
             continue
+        if match.group(2) and value <= 5:
+            # Stars are out of 5, the stored rating out of 10. Capped, because
+            # almost no place is rated above 9 and "5 sao" would match nothing.
+            value = min(value * 2, 9.0)
         if 0 < value <= 10:
             return (value, _cut(text, match))
     return (None, text)
@@ -424,15 +537,12 @@ def _avoided_aspects(text: str) -> list[str]:
     """Aspects the user asked not to be complained about."""
     found: list[str] = []
     for marker in AVOID_MARKERS:
-        for match in re.finditer(re.escape(marker), text, re.IGNORECASE):
+        for match in tu.phrase_regex(marker).finditer(text):
             window = text[match.end() : match.end() + AVOID_WINDOW]
             for key, nouns in ASPECT_NOUNS.items():
                 if key in found:
                     continue
-                if any(
-                    re.search(rf"(?<!\w){re.escape(noun)}(?!\w)", window, re.I)
-                    for noun in nouns
-                ):
+                if any(tu.phrase_regex(noun).search(window) for noun in nouns):
                     found.append(key)
     return found
 
@@ -453,15 +563,15 @@ def _apply_concepts(text: str, intent: Intent) -> tuple[str, dict]:
     negations = _negated_spans(text)
     soft: dict = {}
     for cue, concept in kb.CONCEPT_CUES_SORTED:
-        pattern = rf"(?<!\w){re.escape(cue)}(?!\w)"
-        if not re.search(pattern, text, re.IGNORECASE):
+        pattern = tu.phrase_regex(cue)
+        if not pattern.search(text):
             continue
         # "không phải món nước" is not a request for soup. A cue that is itself
         # a negation ("không quá đắt") contains its own marker, so the check
         # is on what precedes it.
-        if not cue.startswith(("không", "đừng")) and _is_negated(text, cue, negations):
+        if not cue.startswith(("không", "đừng")) and _is_negated(text, pattern, negations):
             continue
-        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
+        text = _blank(pattern, text)
         if concept["name"] not in intent.concepts:
             intent.concepts.append(concept["name"])
         _add(intent.dishes, concept.get("dishes", []))
@@ -535,6 +645,37 @@ def _score_confidence(intent: Intent) -> None:
     intent.uncertainties = uncertainties
 
 
+# "pho quan 1 duoi 50k": dishes are matched without diacritics too, but the words
+# that carry a condition were not, so the district and the budget were lost.
+# Only for a query with no diacritic at all, and only where the words around
+# leave one reading: "quan 1" is a district, "quan 1 nguoi" is not.
+_UNACCENTED = [
+    (re.compile(rf"(?<!\w){pattern}(?!\w)"), accented)
+    for pattern, accented in [
+        (r"quan(?= ?\d{1,2}(?! ?(?:nguoi|sao|mon|mien)))", "quận"),
+        (r"duoi(?= ?\d)", "dưới"), (r"tren(?= ?\d)", "trên"),
+        (r"tu(?= ?\d)", "từ"), (r"den(?= ?\d)", "đến"),
+        (r"(?:khoang|tam)(?= ?\d)", "khoảng"),
+        (r"(?<=\d )diem", "điểm"), (r"(?<=\d )nguoi", "người"),
+        (r"(?<=\d )(?:nghin|ngan)", "nghìn"), (r"(?<=\d )tram", "trăm"),
+        (r"(?<=\d )trieu", "triệu"),
+        ("khong", "không"), ("gan day", "gần đây"), ("gan toi", "gần tôi"),
+        ("dang mo", "đang mở"), ("mo cua", "mở cửa"),
+        ("quan an", "quán ăn"), ("re", "rẻ"), (r"(?<!ngoi )lau", "lẩu"),
+    ]
+]
+# Longer than any amount or phone number. The number rules retry from every
+# digit, so a run of thousands took seconds.
+_DIGIT_RUN_RE = re.compile(r"[\d.,]{20,}")
+
+
+def _restore_accents(text: str) -> str:
+    if text.isascii():
+        for pattern, accented in _UNACCENTED:
+            text = pattern.sub(accented, text)
+    return text
+
+
 def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -> Intent:
     """Turn a free-text query into an :class:`Intent`.
 
@@ -543,8 +684,8 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
     so "bún bò huế" is never shredded into "bún" + "bò".
     """
     intent = Intent(raw_query=query or "")
-    normalized = tu.normalize(query)
-    if not normalized:
+    normalized = _restore_accents(_DIGIT_RUN_RE.sub(" ", tu.normalize(query)))
+    if not normalized.strip():
         return intent
 
     # 1. English -> Vietnamese, then colloquial -> canonical.
@@ -557,6 +698,9 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
     translated = tu.replace_phrases(
         translated, kb.TAG_SYNONYMS, kb.TAG_SYNONYMS_SORTED
     )
+    # A distance is the same request as "gần", and "quận 1 - 3" as both names.
+    translated = _DISTANCE_RE.sub(" gần ", translated)
+    translated = _DISTRICT_PAIR_RE.sub(r"quận \1 quận \2", translated)
     intent.normalized_query = translated
 
     # 2. Numeric constraints, read before any phrase is consumed. Each parser
@@ -566,17 +710,16 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
     stripped = translated
     intent.min_rating, stripped = _parse_rating(stripped)
     intent.price_min, intent.price_max, stripped = _parse_price(stripped)
-    party = _PARTY_RE.search(stripped)
+    party = _PARTY_RE.search(_blank(_PLACE_NUMBER_RE, stripped, "#"))
     if party:
         try:
-            size = int(party.group(1))
+            size = max(int(number) for number in party.groups() if number)
             intent.party_size = size if 1 <= size <= 100 else None
         except ValueError:
             pass
         stripped = _cut(stripped, party)
     intent.open_now = any(
-        re.search(rf"(?<!\w){re.escape(cue)}", translated, re.I)
-        for cue in _OPEN_NOW_CUES
+        tu.phrase_regex(cue).search(translated) for cue in _OPEN_NOW_CUES
     )
 
     if intent.price_max is None and soft.get("price_max"):
@@ -596,14 +739,14 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
     #     crawler happened to apply. A negated cue is dropped rather than
     #     inverted: "không sạch sẽ" is not a request for a dirty restaurant.
     for cue, key in ASPECT_CUES_SORTED:
-        pattern = rf"(?<!\w){re.escape(cue)}(?!\w)"
-        if not re.search(pattern, stripped, re.IGNORECASE):
+        pattern = tu.phrase_regex(cue)
+        if not pattern.search(stripped):
             continue
         # Consumed once read, so the words are not counted again as unread --
         # except cues that are also tags ("yên tĩnh"), which step 6 still needs.
         if cue not in kb.CANDIDATE_TAGS:
-            stripped = re.sub(pattern, " ", stripped, flags=re.IGNORECASE)
-        if _is_negated(translated, cue, negations):
+            stripped = pattern.sub(" ", stripped)
+        if _is_negated(translated, pattern, negations):
             if key not in intent.negated_aspects:
                 intent.negated_aspects.append(key)
             continue
@@ -623,8 +766,8 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
     # 5. Places. Longest alias first so "quận 12" beats "quận 1".
     remaining = stripped
     for alias in kb.LOCATION_ALIASES_SORTED:
-        pattern = rf"(?<!\w){re.escape(alias)}(?!\w)"
-        if re.search(pattern, remaining, re.IGNORECASE):
+        pattern = tu.phrase_regex(alias)
+        if pattern.search(remaining):
             canonical = kb.LOCATION_ALIASES[alias]
             if canonical in kb.MAJOR_CITIES:
                 if canonical not in intent.cities:
@@ -635,20 +778,21 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
                 city = kb.DISTRICT_TO_CITY.get(canonical)
                 if city and city not in intent.cities:
                     intent.cities.append(city)
-            remaining = re.sub(pattern, " ", remaining, flags=re.IGNORECASE)
+            remaining = pattern.sub(" ", remaining)
 
-    # 6. Tags. Longest first, consuming each match.
+    # 6. Tags. Longest first, consuming each match. ``unread`` is the full text
+    #    with the same tags hidden, so in "không ăn bún đậu, tìm bún" the "bún"
+    #    inside the rejected dish does not reject the one that was asked for.
+    unread = translated
     for tag in kb.CANDIDATE_TAGS_SORTED:
-        pattern = rf"(?<!\w){re.escape(tag)}(?!\w)"
-        if tag in CUISINE_WORDS:
-            # "gợi ý" is not Italian food, nor "thẩm mỹ" American: these
-            # one-syllable cuisines count only after a word that makes them one.
-            pattern = rf"(?<!\w)(?:{CUISINE_LEADS})\s+{re.escape(tag)}(?!\w)"
-        if not re.search(pattern, remaining, re.IGNORECASE):
+        pattern = CUISINE_PATTERNS.get(tag) or tu.phrase_regex(tag)
+        if not pattern.search(remaining):
             continue
-        remaining = re.sub(pattern, " ", remaining, flags=re.IGNORECASE)
+        remaining = pattern.sub(" ", remaining)
 
-        if _is_negated(translated, tag, negations):
+        negated = _is_negated(unread, pattern, negations)
+        unread = _blank(pattern, unread)
+        if negated:
             if tag not in intent.exclude:
                 intent.exclude.append(tag)
         elif tag in kb.TIME_TAGS:
@@ -661,20 +805,10 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
             intent.dishes.append(tag)
 
     # 7. Leftover words, minus the constraint phrasing we already consumed.
-    noise = (
-        SORT_DISTANCE_CUES + SORT_PRICE_CUES + SORT_RATING_CUES
-        + NEGATION_CUES + _OPEN_NOW_CUES
-        + STOPWORDS
-    )
-    leftover = tu.remove_phrases(remaining, sorted(noise, key=len, reverse=True))
+    leftover = tu.remove_phrases(remaining, _NOISE_SORTED)
+    # Amounts before punctuation, which "1.5 triệu" needs to be read whole.
+    leftover = _LEFTOVER_AMOUNT_RE.sub(" ", leftover)
     leftover = re.sub(r"[^\w\s]", " ", leftover)
-    # Drop leftover amounts ("100k", "200 nghìn") and bare numbers.
-    leftover = re.sub(
-        r"(?<!\w)\d+(?:[.,]\d+)*\s*(?:k|nghìn|ngàn|tr|triệu|đ|vnd)?(?!\w)",
-        " ",
-        leftover,
-        flags=re.IGNORECASE,
-    )
     intent.free_text = re.sub(r"\s+", " ", leftover).strip()
 
     # 8. Two or more unrecognised words usually means a proper name

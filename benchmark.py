@@ -19,6 +19,20 @@ A metric that moved the wrong way is printed with its delta. Nothing here
 decides whether a change is good; it makes the trade visible instead of
 letting one number hide it.
 
+Which nDCG to compare embedding models on
+-----------------------------------------
+`ndcg@10` counts a restaurant nobody judged as irrelevant. The hand-graded pools
+hold the top 10 of the search as it ran with semantic search off, so that run is
+~100% judged while any embedding brings in unjudged places and loses about ten
+points for it, good or bad. Kept for comparing with old baselines; to compare
+embeddings use the two that do not punish the unknown:
+
+* `ndcg@10_condensed`: on a pooled query, unjudged places are taken out before
+  the top 10 is read. It leans the other way, if anything: a bad unjudged place
+  costs nothing either.
+* `ndcg@10_complete`: only the queries whose every restaurant is judged by rule.
+  Nothing is unknown there, but those queries mostly name a dish or a place.
+
 Requires the service running (AI_EVAL_URL, default http://127.0.0.1:5000).
 """
 
@@ -91,6 +105,9 @@ def distinct_dishes(items: list[dict]) -> int:
 
 
 IR_DEPTH = 10
+# How many results are asked for, so that ten judged ones are left to score
+# once the unjudged are taken out.
+FETCH_DEPTH = 40
 
 
 def ir_scores(ids: list[str], query: dict) -> dict | None:
@@ -123,6 +140,14 @@ def ir_scores(ids: list[str], query: dict) -> dict | None:
             sum(1 for i in top if i in known) / len(top) if top else 1.0
         ),
     }
+
+
+def condensed(ids: list[str], query: dict) -> list[str]:
+    """``ids`` without the places nobody judged; see the module docstring."""
+    if query["complete"]:
+        return ids
+    known = {j["id"] for j in query["judgments"] if j["grade"] is not None}
+    return [i for i in ids if i in known]
 
 
 def run(cases: list[dict], top_k: int = 5, qrels: dict | None = None) -> dict:
@@ -165,7 +190,7 @@ def _run_case(case, query, top_k, results, latencies, failures, confidences, qre
     try:
         response = requests.post(
             f"{API}/recommend",
-            json={"query": query, "limit": max(top_k, IR_DEPTH),
+            json={"query": query, "limit": max(top_k, FETCH_DEPTH),
                   "user_gps": case.get("user_gps")},
             headers=HEADERS, timeout=60,
         )
@@ -182,8 +207,12 @@ def _run_case(case, query, top_k, results, latencies, failures, confidences, qre
 
     ranked = payload.get("scores", [])
     if qrel:
-        scores = ir_scores([item.get("id", "") for item in ranked], qrel)
+        ids = [item.get("id", "") for item in ranked]
+        scores = ir_scores(ids, qrel)
         if scores:
+            scores["condensed"] = ir_scores(condensed(ids, qrel), qrel)["ndcg"]
+            if qrel["complete"]:
+                scores["complete"] = scores["ndcg"]
             results["ir"].append(scores)
     if case.get("max_km") is not None:
         far = [i for i in ranked[:IR_DEPTH] if i.get("distance_km", 0) > case["max_km"]]
@@ -283,9 +312,12 @@ def _finish(results, latencies, failures, groups, confidences, cases):
     }
     ir = results.pop("ir")
     if ir:
-        for key, name in (("ndcg", "ndcg@10"), ("recall", "recall@10"),
+        for key, name in (("ndcg", "ndcg@10"), ("condensed", "ndcg@10_condensed"),
+                          ("complete", "ndcg@10_complete"), ("recall", "recall@10"),
                           ("rr", "mrr@10"), ("judged", "judged@10")):
-            results["metrics"][name] = round(statistics.mean(s[key] for s in ir) * 100, 2)
+            values = [s[key] for s in ir if key in s]
+            if values:
+                results["metrics"][name] = round(statistics.mean(values) * 100, 2)
         results["metrics"]["ir_queries"] = len(ir)
     results["failures"] = failures
     results["groups"] = {name: {"passed": p, "total": t} for name, (p, t) in groups.items()}
@@ -308,6 +340,8 @@ HIGHER_IS_BETTER = {
     "errors": False,
     "low_confidence_rate": False,
     "ndcg@10": True,
+    "ndcg@10_condensed": True,
+    "ndcg@10_complete": True,
     "recall@10": True,
     "mrr@10": True,
     "judged@10": True,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import unicodedata
@@ -13,11 +14,14 @@ from knowledge import strip_accents
 __all__ = [
     "normalize",
     "fold",
+    "phrase_regex",
     "find_phrases",
     "replace_phrases",
     "remove_phrases",
     "haversine_km",
     "clean_coordinate",
+    "PRICE_AMOUNT",
+    "price_token_to_vnd",
     "clean_price",
     "format_price",
 ]
@@ -46,24 +50,18 @@ def fold(text: str) -> str:
     return strip_accents(normalize(text))
 
 
-def _phrase_regex(phrase: str) -> re.Pattern[str]:
+# Compiled once per phrase. One query tests several hundred vocabulary entries,
+# more than ``re``'s own cache holds, so without this every query recompiled
+# them all. The bound is several times the vocabulary, so it never evicts in
+# normal use and stays harmless if a phrase ever comes from outside it.
+@functools.lru_cache(maxsize=8192)
+def phrase_regex(phrase: str) -> re.Pattern[str]:
     """Word-boundary matcher for a possibly multi-word phrase.
 
     The old code tested ``f" {phrase} " in f" {query} "``, which missed any
     phrase sitting next to punctuation ("phở, quận 1" never matched "phở").
     """
     return re.compile(rf"(?<!\w){re.escape(phrase)}(?!\w)", re.IGNORECASE)
-
-
-_REGEX_CACHE: dict[str, re.Pattern[str]] = {}
-
-
-def _cached_regex(phrase: str) -> re.Pattern[str]:
-    pattern = _REGEX_CACHE.get(phrase)
-    if pattern is None:
-        pattern = _phrase_regex(phrase)
-        _REGEX_CACHE[phrase] = pattern
-    return pattern
 
 
 def find_phrases(text: str, phrases: Iterable[str]) -> list[str]:
@@ -75,9 +73,9 @@ def find_phrases(text: str, phrases: Iterable[str]) -> list[str]:
     haystack = text
     found: list[str] = []
     for phrase in phrases:
-        if _cached_regex(phrase).search(haystack):
+        if phrase_regex(phrase).search(haystack):
             found.append(phrase)
-            haystack = _cached_regex(phrase).sub(" ", haystack)
+            haystack = phrase_regex(phrase).sub(" ", haystack)
     return found
 
 
@@ -86,7 +84,7 @@ def replace_phrases(text: str, mapping: dict[str, str], order: Iterable[str]) ->
     result = text
     for phrase in order:
         replacement = mapping[phrase]
-        result = _cached_regex(phrase).sub(f" {replacement} ", result)
+        result = phrase_regex(phrase).sub(f" {replacement} ", result)
     return _WHITESPACE_RE.sub(" ", result).strip()
 
 
@@ -94,7 +92,7 @@ def remove_phrases(text: str, phrases: Iterable[str]) -> str:
     """Strip every given phrase from ``text``."""
     result = text
     for phrase in phrases:
-        result = _cached_regex(phrase).sub(" ", result)
+        result = phrase_regex(phrase).sub(" ", result)
     return _WHITESPACE_RE.sub(" ", result).strip()
 
 
@@ -150,22 +148,39 @@ def clean_coordinate(value) -> float:
     return 0.0
 
 
+# One amount, in three groups: number, unit, and what trails the unit
+# ("2 trăm rưỡi", "1tr5"). A unit must not run on into a word, or "50 trà sữa"
+# is 50 million and "1.5 triệu" leaves "iệu" behind.
+PRICE_AMOUNT = (
+    r"(\d+(?:[.,]\d+)*)"
+    r"(?:\s*(k|nghìn|ngàn|trăm(?:\s*(?:nghìn|ngàn|k))?|triệu|tr|đồng|vnđ|vnd|đ)"
+    r"(?![^\W\d_])(?:\s*(rưỡi(?!\w)|(?<=tr)\d{1,3}(?!\d)))?)?"
+)
 # "100.000 - 200.000đ", "50k - 100k", "Dưới 100.000đ"
-_PRICE_TOKEN_RE = re.compile(r"(\d+(?:[.,]\d+)*)\s*(k|nghìn|ngàn|tr|triệu)?", re.I)
+_PRICE_TOKEN_RE = re.compile(PRICE_AMOUNT, re.I)
+_THOUSANDS_SEP_RE = re.compile(r"[.,](?=\d{3}(?!\d))")
+_UNIT_VND = {
+    "k": 1_000, "nghìn": 1_000, "ngàn": 1_000, "trăm": 100_000,
+    "tr": 1_000_000, "triệu": 1_000_000,
+}
 
 
-def _price_token_to_vnd(number: str, unit: str | None) -> float:
-    digits = number.replace(".", "").replace(",", "")
-    try:
-        amount = float(digits)
-    except ValueError:
-        return 0.0
+def price_token_to_vnd(number: str, unit: str | None, tail: str | None = None) -> float:
+    """VND for the three groups of ``PRICE_AMOUNT``.
+
+    A separator groups thousands only when exactly three digits follow it
+    ("50.000"); otherwise it is a decimal point ("1,5 triệu").
+    """
     unit = (unit or "").lower()
-    if unit in {"k", "nghìn", "ngàn"}:
-        amount *= 1_000
-    elif unit in {"tr", "triệu"}:
-        amount *= 1_000_000
-    return amount
+    # "2 trăm" and "2 trăm nghìn" are the same amount.
+    scale = _UNIT_VND.get("trăm" if unit.startswith("trăm") else unit, 1)
+    try:
+        amount = float(_THOUSANDS_SEP_RE.sub("", number).replace(",", "."))
+        if tail:
+            amount += float(f"0.{tail}") if tail.isdigit() else 0.5
+        return float(round(amount * scale))
+    except (ValueError, OverflowError):
+        return 0.0
 
 
 def clean_price(value) -> float:
@@ -184,7 +199,7 @@ def clean_price(value) -> float:
         return 0.0
 
     amounts = [
-        _price_token_to_vnd(match.group(1), match.group(2))
+        price_token_to_vnd(*match.groups())
         for match in _PRICE_TOKEN_RE.finditer(value)
     ]
     amounts = [a for a in amounts if a > 0]

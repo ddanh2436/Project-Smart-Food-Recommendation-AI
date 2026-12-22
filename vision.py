@@ -141,8 +141,8 @@ class FoodDetector:
         that decides whether a dish gets named -- a 0.18 detection is not worth
         asserting, but it is worth saying "this looks like a noodle soup".
         """
-        if self._model is None and not self._attempted:
-            self.load()
+        if self._model is None:
+            self.load()  # returns at once after a failure, waits if loading
         if self._model is None:
             return []
 
@@ -153,7 +153,9 @@ class FoodDetector:
             # YOLO wants RGB; phone photos are often RGBA or CMYK.
             if image.mode != "RGB":
                 image = image.convert("RGB")
-            results = self._model(image, verbose=False)
+            # A YOLO model keeps the image and results of a call on itself.
+            with self._lock:
+                results = self._model(image, verbose=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning("YOLO inference failed: %s", exc)
             return []

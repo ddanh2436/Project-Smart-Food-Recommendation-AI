@@ -30,7 +30,7 @@ import text_utils as tu
 from data_store import store
 from intent import Intent, parse_intent
 import place_qa
-from search import SearchResult, row_to_payload, search
+from search import SearchResult, read_intent, row_to_payload, search
 
 # --------------------------------------------------------------------------
 # Conversational cues
@@ -63,6 +63,21 @@ REFINEMENTS: dict[str, list[str]] = {
 MORE_CUES = [
     "còn gì khác", "còn quán nào", "khác đi", "thêm đi", "xem thêm",
     "cái khác", "quán khác", "more", "others", "something else",
+]
+# "gần đó" means near the places just shown, not near the user.
+THERE_CUES = ["gần đó", "gần đấy", "quanh đó", "quanh đấy", "near there"]
+
+# Words a follow-up is wrapped in ("dưới 50k thôi", "đổi sang quận 3 nhé").
+# They name nothing to eat, so they are never searched for.
+FOLLOW_UP_FILLER = {
+    "đi", "khác", "nữa", "thôi", "nhé", "nha", "nhỉ", "à", "ạ", "ơi", "vậy",
+    "thế", "luôn", "chỉ", "đổi", "sang", "qua", "thêm", "ok",
+    "only", "just", "instead", "then", "what", "how", "about", "else",
+}
+# Any of these makes a message a search of its own: "quán dưới 50k ở Quận 3".
+NEW_SEARCH_CUES = [
+    "quán", "tiệm", "nhà hàng", "chỗ", "địa điểm", "món", "đồ ăn", "đồ uống",
+    "tìm", "restaurant", "restaurants", "place", "places", "food", "find",
 ]
 
 # ---------------------------------------------------------------------------
@@ -338,24 +353,134 @@ def _detect_refinement(text: str) -> str | None:
     return None
 
 
-def _last_substantive_query(history: list[ChatTurn]) -> str:
-    """The most recent user turn that actually named something to search for.
+def _small_talk(text: str) -> str | None:
+    """The kind of small talk ``text`` is, answered without any search."""
+    if not text:
+        return "greeting"
+    if _matches_any(text, THANKS_CUES) and len(text.split()) <= 4:
+        return "thanks"
+    if _matches_any(text, HELP_CUES):
+        return "help"
+    if _matches_any(text, GREETING_CUES) and len(text.split()) <= 3:
+        return "greeting"
+    return None
+
+
+def _has_subject(intent: Intent) -> bool:
+    """Whether the intent says what to eat or what kind of place, rather than
+    only where, when or for how much."""
+    return bool(
+        intent.dishes or intent.adjectives or intent.concepts
+        or intent.aspects or intent.aspect_avoid
+        or set(intent.free_text.split()) - FOLLOW_UP_FILLER
+    )
+
+
+def _only_constraints(text: str, intent: Intent) -> bool:
+    """"dưới 50k thôi", "ở quận 3 thì sao": conditions for a search that some
+    earlier turn has to supply."""
+    return (
+        not _has_subject(intent)
+        and not _matches_any(text, NEW_SEARCH_CUES + HUNGRY_CUES)
+        and bool(
+            intent.price_min or intent.price_max or intent.min_rating
+            or intent.districts or intent.cities or intent.wants_nearby
+            or intent.time_tags or intent.open_now or intent.exclude
+        )
+    )
+
+
+def _is_follow_up(text: str, intent: Intent) -> bool:
+    return bool(
+        _detect_refinement(text)
+        or _matches_any(text, MORE_CUES)
+        or _only_constraints(text, intent)
+    )
+
+
+def _follow(
+    previous: Intent | None, page: int, text: str, intent: Intent, has_gps: bool
+) -> tuple[Intent, int] | None:
+    """The search and the page a follow-up asks for, or None when there is no
+    earlier search for it to refine."""
+    refinement = _detect_refinement(text)
+    wants_more = _matches_any(text, MORE_CUES)
+    if previous is None:
+        return None
+
+    nearby = intent.wants_nearby or refinement == "distance"
+    if _matches_any(text, THERE_CUES):
+        nearby = False
+        if intent.sort_by == "distance":
+            intent = replace(intent, sort_by="relevance")
+    merged = _merge_intents(previous, replace(intent, wants_nearby=nearby))
+    if nearby and not refinement and has_gps and not (intent.districts or intent.cities):
+        # "gần đây" is a new area as well: around the user, not the old district.
+        merged.districts, merged.cities = [], []
+    if nearby and not has_gps:
+        merged.sort_by = "rating"
+    if refinement and (refinement != "distance" or has_gps):
+        merged.sort_by = refinement
+
+    # Page forward only through a list that has been shown: a new condition or
+    # a new order makes a new list, which starts from its top.
+    return merged, page + 1 if wants_more and merged == previous else 0
+
+
+def _read_subject(query: str, has_gps: bool) -> Intent:
+    intent = read_intent(query, has_gps)
+    if intent.wants_nearby and not has_gps:
+        # A "near me" question with no coordinates cannot be ordered by
+        # distance; ordering by quality is the most useful honest substitute.
+        intent.sort_by = "rating"
+    return intent
+
+
+def _is_about_place(message: str, history: list[ChatTurn]) -> bool:
+    """A question about a place already shown, which starts no search."""
+    if not (place_qa.topics_of(message) or place_qa.is_question(message)):
+        return False
+    reference = place_qa.resolve(message, history)
+    return reference is not None and not reference.similar
+
+
+def _conversation(
+    history: list[ChatTurn], has_gps: bool
+) -> tuple[Intent | None, int]:
+    """The search the conversation stands at, and the page of it shown last.
 
     Taking simply the last user turn was wrong for a chain of follow-ups:
-    after "phở ở Hà Nội" -> "rẻ hơn đi" -> "còn gì khác", the last turn is
-    itself a refinement, so the bot ended up searching for the literal word
-    "đi". Walking back to the last turn with real constraints keeps the
-    original subject alive across any number of refinements.
+    after "phở ở Hà Nội" -> "dưới 50k thôi" -> "còn gì khác", the last turn is
+    itself a refinement. So walk back to the last turn that named a subject,
+    then apply every refinement made since, in order.
     """
-    for turn in reversed(history or []):
-        if turn.role != "user" or not turn.text.strip():
-            continue
+    current: Intent | None = None
+    follow_ups: list[tuple[ChatTurn, str, Intent]] = []
+    for position in range(len(history) - 1, -1, -1):
+        turn = history[position]
         text = tu.normalize(turn.text)
-        if _detect_refinement(text) or _matches_any(text, MORE_CUES):
-            continue  # a refinement, not a subject
-        if parse_intent(turn.text).has_constraints:
-            return turn.text
-    return ""
+        if turn.role != "user" or _small_talk(text):
+            continue
+        if _is_about_place(turn.text, history[:position]):
+            continue
+        intent = parse_intent(turn.text, has_gps=has_gps)
+        if _is_follow_up(text, intent):
+            follow_ups.append((turn, text, intent))
+            continue
+        # One unread word is more often chatter ("hay quá") than a name.
+        if intent.has_constraints or intent.adjectives or intent.concepts or intent.name_like:
+            current = _read_subject(turn.text, has_gps)
+            break
+
+    page = 0
+    for turn, text, intent in reversed(follow_ups):
+        followed = _follow(current, page, text, intent, has_gps)
+        if followed:
+            current, page = followed
+        elif intent.has_constraints:
+            # Nothing to refine at the time, so it was searched on its own.
+            current, page = _read_subject(turn.text, has_gps), 0
+    return current, page
 
 
 def _merge_intents(previous: Intent, current: Intent) -> Intent:
@@ -364,30 +489,58 @@ def _merge_intents(previous: Intent, current: Intent) -> Intent:
     A follow-up like "rẻ hơn" only supplies a ranking, so the dish, area and
     constraints from the previous turn have to survive or the bot starts over.
     """
-    merged = Intent(
-        raw_query=current.raw_query,
-        normalized_query=current.normalized_query or previous.normalized_query,
-        dishes=current.dishes or previous.dishes,
+    new_area = bool(current.districts or current.cities)
+    price_min, price_max = previous.price_min, previous.price_max
+    if current.price_min is not None or current.price_max is not None:
+        if current.price_min is not None:
+            price_min = current.price_min
+        if current.price_max is not None:
+            price_max = current.price_max
+        if price_min and price_max and price_min > price_max:
+            # The two contradict: the bound just stated wins.
+            price_min, price_max = current.price_min, current.price_max
+
+    sort_by = current.sort_by if current.sort_by != "relevance" else previous.sort_by
+    if new_area and previous.wants_nearby and current.sort_by == "relevance":
+        # The order came from "gần đây", which the new area replaces.
+        sort_by = "price" if previous.sort_by == "price" else "relevance"
+
+    merged = replace(
+        # The previous query's wording, free text and confidence stay: they
+        # describe the subject, and the follow-up's own words ("đi", "khác")
+        # would be searched for as if they were a name.
+        previous,
+        dishes=[d for d in current.dishes or previous.dishes if d not in current.exclude],
         adjectives=current.adjectives or previous.adjectives,
         time_tags=current.time_tags or previous.time_tags,
-        exclude=list({*previous.exclude, *current.exclude}),
-        districts=current.districts or previous.districts,
-        cities=current.cities or previous.cities,
-        price_min=current.price_min if current.price_min is not None else previous.price_min,
-        price_max=current.price_max if current.price_max is not None else previous.price_max,
+        exclude=[
+            tag for tag in dict.fromkeys(previous.exclude + current.exclude)
+            if tag not in current.dishes
+        ],
+        # A district carries its city, so the pair is replaced together: a new
+        # one must not be widened to the old city, nor kept beside it.
+        districts=current.districts if new_area else previous.districts,
+        cities=current.cities if new_area else previous.cities,
+        wants_nearby=current.wants_nearby or (previous.wants_nearby and not new_area),
+        price_min=price_min,
+        price_max=price_max,
         min_rating=current.min_rating if current.min_rating is not None else previous.min_rating,
         party_size=current.party_size or previous.party_size,
         open_now=current.open_now or previous.open_now,
-        sort_by=current.sort_by if current.sort_by != "relevance" else previous.sort_by,
-        free_text=current.free_text or previous.free_text,
+        sort_by=sort_by,
+        concepts=current.concepts or previous.concepts,
         # Carried forward like the other slots. Without these a follow-up such
         # as "rẻ hơn đi" dropped the aspect preference the user had already
         # stated, so "quán sạch sẽ ở Quận 1" silently stopped caring about
         # hygiene one turn later.
         aspects=current.aspects or previous.aspects,
-        aspect_avoid=list({*previous.aspect_avoid, *current.aspect_avoid}),
+        aspect_avoid=list(dict.fromkeys(previous.aspect_avoid + current.aspect_avoid)),
     )
-    merged.name_like = len(merged.free_text.split()) >= 2
+    if current.dishes and not set(current.dishes) & set(previous.dishes):
+        # Another dish is another subject; the old one's name no longer applies.
+        merged.raw_query = current.raw_query
+        merged.normalized_query = current.normalized_query
+        merged.free_text, merged.name_like = "", False
     return merged
 
 
@@ -555,8 +708,10 @@ def _search_around(
     if not centre:
         return None
     wider = replace(intent, districts=[], cities=[], wants_nearby=False)
-    query = " ".join([_compose(wider), *wider.time_tags])
-    result = search(query, user_gps=centre, limit=limit + len(shown), prefs=prefs)
+    result = search(
+        intent.raw_query, user_gps=centre, limit=limit + len(shown), prefs=prefs,
+        intent=wider,
+    )
     rows = result.rows[~result.rows["id"].isin(shown)].head(limit)
     if rows.empty:
         return None
@@ -585,33 +740,16 @@ def respond(
     text = tu.normalize(message)
 
     # --- small talk, handled before any search ---------------------------
-    if not text:
+    talk = _small_talk(text)
+    if talk:
+        reply = {
+            "greeting": GREETING_REPLIES, "thanks": THANKS_REPLIES, "help": HELP_REPLIES,
+        }[talk][lang]
         return {
-            "reply": random.choice(GREETING_REPLIES[lang]),
+            "reply": reply if isinstance(reply, str) else random.choice(reply),
             "results": [],
             "intent": None,
-            "kind": "greeting",
-        }
-    if _matches_any(text, THANKS_CUES) and len(text.split()) <= 4:
-        return {
-            "reply": random.choice(THANKS_REPLIES[lang]),
-            "results": [],
-            "intent": None,
-            "kind": "thanks",
-        }
-    if _matches_any(text, HELP_CUES):
-        return {
-            "reply": HELP_REPLIES[lang],
-            "results": [],
-            "intent": None,
-            "kind": "help",
-        }
-    if _matches_any(text, GREETING_CUES) and len(text.split()) <= 3:
-        return {
-            "reply": random.choice(GREETING_REPLIES[lang]),
-            "results": [],
-            "intent": None,
-            "kind": "greeting",
+            "kind": talk,
         }
 
     has_gps = bool(user_gps and len(user_gps) == 2)
@@ -666,21 +804,13 @@ def respond(
             }
 
     # --- follow-up refinement --------------------------------------------
-    refinement = _detect_refinement(text)
-    wants_more = _matches_any(text, MORE_CUES)
-    previous_query = _last_substantive_query(history)
-
-    if (refinement or wants_more) and previous_query:
-        # A refinement carries no subject of its own, so search the previous
-        # subject again and only change how the results are ordered. Using the
-        # refinement's own words as the query made the bot search for "đi".
-        previous_intent = parse_intent(previous_query, has_gps=has_gps)
-        intent = _merge_intents(previous_intent, intent)
-        if refinement:
-            intent.sort_by = refinement
-        effective_query = previous_query
-    else:
-        effective_query = message
+    followed = None
+    if _is_follow_up(text, intent):
+        followed = _follow(*_conversation(history, has_gps), text, intent, has_gps)
+    # "còn gì khác" shows the *next* places, not the same ones again.
+    page = 0
+    if followed:
+        intent, page = followed
 
     # --- too vague to search ---------------------------------------------
     if not intent.has_constraints and _matches_any(text, HUNGRY_CUES):
@@ -695,39 +825,15 @@ def respond(
         }
 
     # --- search -----------------------------------------------------------
-    # "còn gì khác" should show the *next* places, not repeat the same ones, so
-    # page forward by however many times the user has already asked for more.
-    page = _more_count(history) if wants_more else 0
+    # The order is on the intent before searching, so it ranks every match and
+    # not just a page of them.
+    if not followed:
+        intent = _read_subject(message, has_gps)
     offset = page * limit
     result = search(
-        effective_query, user_gps=user_gps, limit=max(limit + offset, 10),
-        prefs=prefs,
+        intent.raw_query, user_gps=user_gps, limit=max(limit + offset, 10),
+        prefs=prefs, intent=intent,
     )
-
-    # A "near me" question with no coordinates cannot be ordered by distance;
-    # ordering by quality is the most useful honest substitute.
-    if result.intent.wants_nearby and not has_gps and not result.rows.empty:
-        from search import _order  # internal helper, deliberately reused
-
-        result.intent.sort_by = "rating"
-        result = SearchResult(
-            result.intent,
-            _order(result.rows, result.intent),
-            result.total_before_ranking,
-            result.relaxed_filters,
-        )
-
-    if refinement:
-        # Re-rank the already-filtered set by what the follow-up asked for.
-        result.intent.sort_by = refinement
-        from search import _order  # internal helper, deliberately reused
-
-        result = SearchResult(
-            result.intent,
-            _order(result.rows, result.intent),
-            result.total_before_ranking,
-            result.relaxed_filters,
-        )
 
     rows = result.rows.iloc[offset : offset + limit]
     exhausted = False
@@ -783,7 +889,9 @@ def respond(
     # back ranked by relevance, so "quán phở gần đây" listed places in Hà Nội
     # and Đà Lạt as though they were nearby. Say what is missing instead, and
     # fall back to quality rather than pretending the order means proximity.
-    if result.intent.wants_nearby and not has_gps:
+    # Not once a follow-up asked for another order ("rẻ hơn đi"): this reply
+    # was given the turn before, and "highest-rated" would no longer be true.
+    if result.intent.wants_nearby and not has_gps and result.intent.sort_by == "rating":
         return {
             "reply": NEED_LOCATION_REPLIES[lang],
             "results": payloads,
@@ -820,20 +928,3 @@ def respond(
         "slots_missing": missing,
         "chips": chips,
     }
-
-
-def _more_count(history: list[ChatTurn]) -> int:
-    """How many times the user has already asked for more, since the last
-    substantive query. Used to page forward through the result list."""
-    count = 0
-    for turn in reversed(history or []):
-        if turn.role != "user" or not turn.text.strip():
-            continue
-        text = tu.normalize(turn.text)
-        if _matches_any(text, MORE_CUES):
-            count += 1
-            continue
-        if _detect_refinement(text):
-            continue
-        break  # reached the subject turn
-    return count + 1

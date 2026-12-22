@@ -26,6 +26,13 @@ Queries the rules cannot grade ("trời mưa nên ăn gì") get the current top 
 as a pool with grade null. benchmark.py skips a query until it has at least
 one grade, and reports how much of each top 10 was judged.
 
+Limit of those pools: they hold what one system returned, the search with
+embeddings off, so a system that ranks differently is short of judgments and
+its plain nDCG drops for it (see benchmark.py for the metrics that allow for
+that). Pooling a second system is not a matter of calling search() twice: the
+sheet tells places of one name apart by "(2)", numbered over the whole pool, so
+a new place could take over the grade of an old one.
+
 Those are graded by hand in qrels_to_grade.json: query, name, the facts a
 grader needs (district, price, score, hours, distance, review shares) and the
 grade -- no IDs. A rebuild reads the grades back into search_qrels.json, which

@@ -58,7 +58,7 @@ pipeline('sentiment-analysis', model='5CD-AI/Vietnamese-Sentiment-visobert')" \
 
 RUN python -c "\
 from sentence_transformers import SentenceTransformer; \
-SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2')" \
+SentenceTransformer('intfloat/multilingual-e5-small')" \
     || echo 'WARN: embedding model not pre-cached, will download at runtime'
 
 EXPOSE 7860

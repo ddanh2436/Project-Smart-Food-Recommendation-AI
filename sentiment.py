@@ -128,8 +128,8 @@ class SentimentAnalyzer:
         if not texts:
             return results
 
-        if self._pipeline is None and not self._attempted:
-            self.load()
+        if self._pipeline is None:
+            self.load()  # returns at once after a failure, waits if loading
         if self._pipeline is None:
             return results
 
@@ -140,7 +140,9 @@ class SentimentAnalyzer:
             return results
 
         try:
-            raw = self._pipeline([cleaned[i] for i in indices], batch_size=16)
+            # The tokenizer inside is not thread-safe ("Already borrowed").
+            with self._lock:
+                raw = self._pipeline([cleaned[i] for i in indices], batch_size=16)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Sentiment inference failed: %s", exc)
             return results
