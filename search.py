@@ -793,8 +793,12 @@ def _filter_and_rank(
         working = _apply_filter(working, ~solo, "party", relaxed)
 
     if intent.exclude:
+        refused = list(intent.exclude)
+        if "hải sản" in refused:
+            # A snail or crab place is not always tagged "hải sản".
+            refused += [tag for tag in kb.SEAFOOD_TAGS if tag not in intent.dishes]
         working = _apply_filter(
-            working, ~_tag_contains(working, intent.exclude), "exclude", relaxed
+            working, ~_tag_contains(working, refused), "exclude", relaxed
         )
 
     # The dish is the primary intent, so it is filtered *before* the secondary

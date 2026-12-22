@@ -65,7 +65,7 @@ Quy tắc:
 - adjectives: đặc điểm quán mong muốn (dùng để xếp hạng, không lọc).
 - aspects: khía cạnh cần được khen: food, price, service, space (không gian), hygiene, parking.
 - exclude: món/đặc điểm người dùng KHÔNG muốn.
-- price_max: giá tối đa (VND) nếu câu có ý về giá, ngược lại null.
+- price_max: giá tối đa (VND) nếu câu có ý về giá, ngược lại null. Tiếng lóng: "1 cành" = 1.000, "1 xị" hay "1 lít" = 100.000, "1 củ" = 1.000.000.
 - sort_by: "price" nếu ưu tiên rẻ, "rating" nếu ưu tiên ngon/nổi tiếng, "distance" nếu muốn gần, còn lại "relevance".
 - clarify: true nếu câu không phải tìm quán ăn, hoặc quá mơ hồ để điền trường nào.
 """
@@ -242,6 +242,10 @@ def refine(intent: Intent, query: str) -> Intent:
     add(intent.adjectives, _clean(reading.get("adjectives"), ADJECTIVES))
     add(intent.aspects, _clean(reading.get("aspects"), ASPECTS))
     add(intent.exclude, _clean(reading.get("exclude"), DISHES + ADJECTIVES))
+    # A dish the rules took as wanted and the model as refused ("ngấy phở rồi")
+    # is refused: the rules only saw its name, not the sentence around it.
+    intent.dishes = [d for d in intent.dishes if d not in intent.exclude]
+    intent.adjectives = [a for a in intent.adjectives if a not in intent.exclude]
     add(intent.time_tags, _clean(reading.get("time_tags"), TIME_TAGS, 2))
     for district in _clean(reading.get("districts"), DISTRICTS, 4):
         add(intent.districts, [district])

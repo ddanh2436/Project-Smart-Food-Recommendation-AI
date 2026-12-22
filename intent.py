@@ -56,9 +56,11 @@ NEGATION_CUES = [
     "không thích", "không ăn được", "không ăn", "không muốn", "không có",
     "chẳng thích", "đừng", "ngoại trừ", "ngoài trừ", "trừ", "không",
     "no", "without", "except", "not",
+    "dị ứng với", "dị ứng", "kiêng", "ngán", "chán", "allergic to",
 ]
 # These introduce a list, so a bare comma does not end them: "trừ hải sản, ốc".
 EXCEPT_CUES = {"ngoại trừ", "ngoài trừ", "trừ", "except"}
+ALLERGY_CUES = {"dị ứng với", "dị ứng", "allergic to"}
 # Words that start with a cue and negate nothing the user could be served.
 NOT_NEGATION = ["không biết", "không rõ", "không phải nghĩ", "không gian", "không khí"]
 
@@ -68,10 +70,11 @@ _WISH = r"muốn|tìm|thèm|nên|want|looking for"
 _NEGATION_RE = re.compile(
     rf"(?<!\w)(?!(?:{'|'.join(NOT_NEGATION)})(?!\w))"
     r"(?!không quá \d)"  # "không quá 100k" is a ceiling
+    r"(?<!ăn )(?<!không )(?<!chẳng )(?<!đừng )"  # "ăn kiêng", "ăn không ngán"
     rf"({'|'.join(sorted(NEGATION_CUES, key=len, reverse=True))})(?!\w)"
     # "có phở không hay bún", "có phở không nhỉ": a question, not a negation.
     r"(?!\s+(?:hay(?! ăn)|hoặc|và|nhỉ|ạ|vậy|bạn|hả)(?!\w))"
-    rf"(?:\s+(?:{_WISH}|ăn|hề|có|còn|cần|phải)(?!\w))*",
+    rf"(?:\s+(?:{_WISH}|ăn|hề|có|còn|cần|phải|gợi ý|món)(?!\w))*",
     re.IGNORECASE,
 )
 
@@ -261,6 +264,13 @@ def _denied_items(separator: str) -> re.Pattern[str]:
 
 _DENIED_RE = _denied_items(rf"\s+{_AND}")
 _DENIED_LIST_RE = _denied_items(rf"(?:\s+{_AND}|\s*,\s*(?:{_AND})?)")
+# "dị ứng tôm cua ghẹ": more seafood is more of the allergy, with or without a
+# separator; anything else after it ("dị ứng tôm, lẩu quận 1") is the wish.
+_DENIED_ALLERGY_RE = re.compile(
+    rf"\s+(?!(?:{_NEW_CLAUSE})(?!\w)){_ITEM}"
+    rf"(?:(?:\s*,\s*|\s+)(?:{_AND})?(?:{'|'.join(kb.SEAFOOD_TAGS)})(?!\w))*",
+    re.IGNORECASE,
+)
 
 # One-syllable cuisine tags that are also ordinary word endings ("gợi ý",
 # "thẩm mỹ", "lo âu"), and the words that make them a cuisine.
@@ -281,7 +291,7 @@ STOPWORDS = [
     "tôi", "mình", "tớ", "em", "anh", "chị", "bạn", "cho", "với", "và",
     "ở", "tại", "vùng", "gần", "đồ", "món", "loại", "kiểu",
     "gì", "nào", "đó", "này", "thì", "là", "có", "được", "hơi", "khá",
-    "mà", "nhưng", "chỉ", "thèm", "nhé", "nha", "ạ", "đi", "cái", "chút", "còn",
+    "mà", "nhưng", "chỉ", "thèm", "nhé", "nha", "ạ", "đi", "cái", "chút", "còn", "bị", "rồi",
     "gợi ý", "một vài", "vài", "mấy", "buổi", "bữa", "hôm nay", "nay", "hãy",
     "giá", "mức giá", "điểm", "sao", "người", "phần", "suất",
     "nhất", "rất", "lắm", "quá", "hơn", "trên", "dưới", "khoảng", "tầm",
@@ -417,8 +427,13 @@ def _negated_spans(text: str) -> list[tuple[int, int]]:
     """Character ranges that a negation cue applies to."""
     spans: list[tuple[int, int]] = []
     for match in _NEGATION_RE.finditer(text):
-        listing = match.group(1) in EXCEPT_CUES
-        denied = (_DENIED_LIST_RE if listing else _DENIED_RE).match(text, match.end())
+        cue = match.group(1).lower()
+        items = (
+            _DENIED_ALLERGY_RE if cue in ALLERGY_CUES
+            else _DENIED_LIST_RE if cue in EXCEPT_CUES
+            else _DENIED_RE
+        )
+        denied = items.match(text, match.end())
         if denied:
             # From just inside the cue, so "không ăn vặt" negates "ăn vặt".
             spans.append((match.start() + 1, denied.end()))
@@ -659,7 +674,8 @@ _UNACCENTED = [
         (r"(?<=\d )diem", "điểm"), (r"(?<=\d )nguoi", "người"),
         (r"(?<=\d )(?:nghin|ngan)", "nghìn"), (r"(?<=\d )tram", "trăm"),
         (r"(?<=\d )trieu", "triệu"),
-        ("khong", "không"), ("gan day", "gần đây"), ("gan toi", "gần tôi"),
+        ("khong an", "không ăn"), ("khong", "không"), ("di ung", "dị ứng"),
+        ("hai san", "hải sản"), (r"tom(?! yum)", "tôm"), ("gan day", "gần đây"), ("gan toi", "gần tôi"),
         ("dang mo", "đang mở"), ("mo cua", "mở cửa"),
         ("quan an", "quán ăn"), ("re", "rẻ"), (r"(?<!ngoi )lau", "lẩu"),
     ]
