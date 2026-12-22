@@ -16,6 +16,7 @@ os.environ.update(
 )
 sys.stdout.reconfigure(encoding="utf-8")
 
+import llm_parser
 from config import settings
 from intent import parse_intent
 
@@ -123,9 +124,44 @@ def check_noise() -> None:
         check(label, took < 1.0, f"{took:.2f}s")
 
 
+def check_refusals() -> None:
+    """Allergies and "had enough of it" refuse a dish instead of asking for it."""
+    cases = [
+        ("bị dị ứng tôm, tìm quán lẩu quận 1", ["lẩu"], ["tôm"]),
+        ("dị ứng tôm, lẩu quận 1", ["lẩu"], ["tôm"]),
+        ("dị ứng tôm cua ghẹ", [], ["tôm", "cua", "ghẹ"]),
+        ("dị ứng hải sản mà thèm đồ nướng", ["nướng"], ["hải sản"]),
+        ("lẩu cho người dị ứng hải sản", ["lẩu"], ["hải sản"]),
+        ("di ung tom, tim quan lau quan 1", ["lẩu"], ["tôm"]),
+        ("di ung hai san", [], ["hải sản"]),
+        ("khong an pho", [], ["phở"]),
+        ("allergic to shrimp, looking for pho", ["phở"], ["tôm"]),
+        ("ngán phở rồi", [], ["phở"]),
+        ("đừng gợi ý trà sữa nữa", [], ["trà sữa"]),
+        ("quán ăn kiêng có gà luộc", ["gà luộc"], []),
+        ("phở ăn hoài không ngán", ["phở"], []),
+    ]
+    for query, dishes, exclude in cases:
+        intent = parse_intent(query)
+        got = (sorted(intent.dishes), sorted(intent.exclude))
+        check(query, got == (sorted(dishes), sorted(exclude)), got)
+
+    # The model says a dish is refused: that beats the rules having seen its name.
+    real = llm_parser.enabled, llm_parser._ask
+    llm_parser.enabled = lambda: True
+    llm_parser._ask = lambda query: {"dishes": [], "exclude": ["phở"], "clarify": False}
+    try:
+        query = "ngấy phở lắm"
+        intent = llm_parser.refine(parse_intent(query), query)
+    finally:
+        llm_parser.enabled, llm_parser._ask = real
+    check("model refusal wins", intent.dishes == [] and intent.exclude == ["phở"],
+          (intent.dishes, intent.exclude))
+
+
 if __name__ == "__main__":
     for run in (check_env, check_negation, check_money, check_districts,
-                check_variants, check_noise):
+                check_variants, check_refusals, check_noise):
         run()
     for line in FAILED:
         print("FAIL", line)

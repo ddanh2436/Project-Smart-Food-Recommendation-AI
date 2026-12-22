@@ -453,6 +453,9 @@ LOCATION_ALIASES_SORTED: list[str] = sorted(LOCATION_ALIASES, key=len, reverse=T
 EN_VI_SORTED: list[str] = sorted(EN_VI_MAPPING, key=len, reverse=True)
 TAG_SYNONYMS_SORTED: list[str] = sorted(TAG_SYNONYMS, key=len, reverse=True)
 
+# What "hải sản" covers when it is refused.
+SEAFOOD_TAGS: list[str] = ["hải sản", "ốc", "tôm", "cua", "ghẹ", "hàu", "mực", "bạch tuộc"]
+
 # Dish tags only: everything that is not purely an adjective or a time hint.
 DISH_TAGS: set[str] = {
     tag for tag in CANDIDATE_TAGS
