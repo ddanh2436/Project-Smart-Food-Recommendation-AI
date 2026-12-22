@@ -332,6 +332,19 @@ async def health() -> dict:
 # ==========================================================================
 # Recommendation
 # ==========================================================================
+def _require_data() -> None:
+    """503 when no restaurant is loaded: "nothing found" would be untrue.
+
+    Called after the search, which is what loads the data when it is missing.
+    """
+    if not store.is_ready:
+        raise HTTPException(
+            503,
+            store.status()["load_error"]
+            or "Restaurant data is not loaded yet, please retry shortly.",
+        )
+
+
 @app.post("/recommend", response_model=RecommendResponse)
 async def handle_recommend(request: RecommendRequest) -> dict:
     result = search(
@@ -341,12 +354,7 @@ async def handle_recommend(request: RecommendRequest) -> dict:
         limit=request.limit,
         candidate_ids=request.candidate_ids,
     )
-    if not store.is_ready:
-        raise HTTPException(
-            503,
-            store.status()["load_error"]
-            or "Restaurant data is not loaded yet, please retry shortly.",
-        )
+    _require_data()
     return {
         "sort_by": result.sort_by,
         "scores": [row_to_payload(row, result.intent) for _, row in result.rows.iterrows()],
@@ -379,6 +387,8 @@ async def handle_chat(request: ChatRequest) -> dict:
         limit=request.limit,
         prefs=request.prefs.model_dump() if request.prefs else None,
     )
+    if outcome["kind"] not in {"greeting", "thanks", "help"}:
+        _require_data()
     return {
         "reply": outcome["reply"],
         "reply_text": outcome["reply"],  # legacy key
@@ -387,6 +397,8 @@ async def handle_chat(request: ChatRequest) -> dict:
         "intent": outcome.get("intent"),
         "total_matches": outcome.get("total_matches", 0),
         "relaxed_filters": outcome.get("relaxed_filters", []),
+        "slots_missing": outcome.get("slots_missing", []),
+        "chips": outcome.get("chips", []),
     }
 
 
@@ -492,6 +504,7 @@ async def search_by_image(file: UploadFile = File(...)) -> dict:
         }
 
     result = search(dish, limit=10)
+    _require_data()
     return {
         "detected_food": dish,
         "confidence": prediction.get("confidence"),
