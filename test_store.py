@@ -164,9 +164,31 @@ def check_search_keeps_one_snapshot() -> None:
         search.store, search._location_mask = original_store, original_filter
 
 
+def check_no_extra_reads() -> None:
+    store = FakeStore(rows("phở"))
+    store.gate.clear()
+    seen = []
+    # Everyone arriving during the very first load waits for that one read.
+    callers = [threading.Thread(target=lambda: (store.ensure_fresh(), seen.append(store.is_ready)))
+               for _ in range(10)]
+    for thread in callers:
+        thread.start()
+    store.gate.set()
+    for thread in callers:
+        thread.join(5)
+    assert seen == [True] * 10 and store.fetches == 1
+
+    # Fresh data is not read again before the TTL.
+    clock.now += settings.data_refresh_seconds
+    store.ensure_fresh()
+    store.settle()
+    assert store.fetches == 1
+
+
 if __name__ == "__main__":
     check_failure_keeps_data()
     check_first_load()
+    check_no_extra_reads()
     check_refresh_in_background()
     check_search_keeps_one_snapshot()
     print("store self-checks passed")

@@ -645,6 +645,37 @@ def _score_confidence(intent: Intent) -> None:
     intent.uncertainties = uncertainties
 
 
+# "pho quan 1 duoi 50k": dishes are matched without diacritics too, but the words
+# that carry a condition were not, so the district and the budget were lost.
+# Only for a query with no diacritic at all, and only where the words around
+# leave one reading: "quan 1" is a district, "quan 1 nguoi" is not.
+_UNACCENTED = [
+    (re.compile(rf"(?<!\w){pattern}(?!\w)"), accented)
+    for pattern, accented in [
+        (r"quan(?= ?\d{1,2}(?! ?(?:nguoi|sao|mon|mien)))", "quận"),
+        (r"duoi(?= ?\d)", "dưới"), (r"tren(?= ?\d)", "trên"),
+        (r"tu(?= ?\d)", "từ"), (r"den(?= ?\d)", "đến"),
+        (r"(?:khoang|tam)(?= ?\d)", "khoảng"),
+        (r"(?<=\d )diem", "điểm"), (r"(?<=\d )nguoi", "người"),
+        (r"(?<=\d )(?:nghin|ngan)", "nghìn"), (r"(?<=\d )tram", "trăm"),
+        (r"(?<=\d )trieu", "triệu"),
+        ("khong", "không"), ("gan day", "gần đây"), ("gan toi", "gần tôi"),
+        ("dang mo", "đang mở"), ("mo cua", "mở cửa"),
+        ("quan an", "quán ăn"), ("re", "rẻ"), (r"(?<!ngoi )lau", "lẩu"),
+    ]
+]
+# Longer than any amount or phone number. The number rules retry from every
+# digit, so a run of thousands took seconds.
+_DIGIT_RUN_RE = re.compile(r"[\d.,]{20,}")
+
+
+def _restore_accents(text: str) -> str:
+    if text.isascii():
+        for pattern, accented in _UNACCENTED:
+            text = pattern.sub(accented, text)
+    return text
+
+
 def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -> Intent:
     """Turn a free-text query into an :class:`Intent`.
 
@@ -653,8 +684,8 @@ def parse_intent(query: str, has_gps: bool = False, use_concepts: bool = True) -
     so "bún bò huế" is never shredded into "bún" + "bò".
     """
     intent = Intent(raw_query=query or "")
-    normalized = tu.normalize(query)
-    if not normalized:
+    normalized = _restore_accents(_DIGIT_RUN_RE.sub(" ", tu.normalize(query)))
+    if not normalized.strip():
         return intent
 
     # 1. English -> Vietnamese, then colloquial -> canonical.
