@@ -60,7 +60,8 @@ Chạy toàn bộ service với từng model ứng viên rồi dùng `benchmark.
 
 | Model | Kích thước | Prefix truy vấn | Ghi chú |
 | --- | --- | --- | --- |
-| `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | 118M | không | **baseline hiện tại** |
+| `intfloat/multilingual-e5-small` | 118M | có sẵn trong `config.py` | **baseline hiện tại** |
+| `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | 118M | không | mặc định cũ |
 | `AITeamVN/Vietnamese_Embedding_v2` | 568M | không | bge-m3 fine-tune tiếng Việt, khoảng 1,1M triplet |
 | `Qwen/Qwen3-Embedding-0.6B` | 600M | `Instruct: ...\nQuery:` | đa ngôn ngữ, MMTEB-R 64.6 |
 | `Alibaba-NLP/gte-multilingual-base` | 305M | không | cần `EMBEDDING_TRUST_REMOTE_CODE=true` |
@@ -70,6 +71,7 @@ Chạy toàn bộ service với từng model ứng viên rồi dùng `benchmark.
 import json, time, signal, requests
 
 CANDIDATES = {
+    "e5small": {"EMBEDDING_MODEL": "intfloat/multilingual-e5-small"},
     "minilm":  {"EMBEDDING_MODEL": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"},
     "aiteam2": {"EMBEDDING_MODEL": "AITeamVN/Vietnamese_Embedding_v2"},
     "qwen06":  {"EMBEDDING_MODEL": "Qwen/Qwen3-Embedding-0.6B",

@@ -880,8 +880,11 @@ def _filter_and_rank(
                 return SearchResult(intent, working.iloc[0:0], 0, relaxed)
         if dish_unmatched:
             # Some rows do carry query evidence: keep only those, so a search
-            # for coffee never answers with the district's best pizza.
-            keep = content_scores >= MIN_CONTENT_SCORE
+            # for coffee never answers with the district's best pizza. The
+            # embedding alone cleared the first floor, hence the second one.
+            keep = (content_scores >= MIN_CONTENT_SCORE) & (
+                content_scores - semantic_scores >= MIN_LEXICAL_SCORE
+            )
             working = working[keep]
             if working.empty:
                 return SearchResult(intent, working, 0, relaxed)

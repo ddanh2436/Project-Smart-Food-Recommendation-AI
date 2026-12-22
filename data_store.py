@@ -188,6 +188,16 @@ def _tags_to_text(value) -> str:
     return str(value)
 
 
+def rescale_cosine(
+    cosine: np.ndarray, span: tuple[float, float] | None
+) -> np.ndarray:
+    """Spread ``span`` over 0..1, so search.py's weights fit any model."""
+    if span is None:
+        return cosine
+    low, high = span
+    return np.clip((cosine - low) / (high - low), 0.0, 1.0)
+
+
 @dataclass(frozen=True)
 class Snapshot:
     """One load of the collection with the indexes built from it.
@@ -219,13 +229,14 @@ class Snapshot:
             return np.zeros(len(self.frame), dtype="float32")
 
     def semantic_scores(self, query: str) -> np.ndarray:
-        """Cosine similarity in embedding space, or zeros when unavailable."""
+        """Similarity in embedding space, or zeros when unavailable."""
         if self.embeddings is None:
             return np.zeros(len(self.frame), dtype="float32")
         try:
             vector = self.encode([settings.embedding_query_prefix + query])
             # Both sides are L2-normalized, so a dot product is the cosine.
-            return (self.embeddings @ vector[0]).ravel()
+            cosine = (self.embeddings @ vector[0]).ravel()
+            return rescale_cosine(cosine, settings.embedding_cosine_range)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Semantic scoring failed: %s", exc)
             return np.zeros(len(self.frame), dtype="float32")

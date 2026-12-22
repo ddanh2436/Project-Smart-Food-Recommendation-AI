@@ -82,11 +82,17 @@ Bộ đo gồm 136 câu tìm kiếm với đáp án theo **ID quán**, chấm th
 bộ quán, phần còn lại lấy top 10 rồi chấm tay (pooling). Chỉ số là nDCG@10, recall@10 và MRR@10, cộng thêm các nhóm
 kiểm tra riêng (khoảng cách, câu khó, câu phải trả rỗng). Model mới chỉ được thay vào khi tốt hơn trên bộ đo này.
 
+nDCG@10 thô coi quán chưa ai chấm là không liên quan. Các câu chấm tay chỉ lấy top 10 của lần tìm **tắt** embedding,
+nên bật embedding nào cũng bị trừ oan. Khi so embedding thì đọc hai chỉ số này:
+
+- `ndcg@10_condensed`: bỏ các quán chưa chấm ra khỏi danh sách rồi mới lấy top 10;
+- `ndcg@10_complete`: chỉ tính trên 76 câu đã chấm đủ mọi quán.
+
 ## Model
 
 | Thành phần | Model | License |
 | --- | --- | --- |
-| Embedding | [paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | Apache-2.0 |
+| Embedding | [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | MIT |
 | Cảm xúc review | [5CD-AI/Vietnamese-Sentiment-visobert](https://huggingface.co/5CD-AI/Vietnamese-Sentiment-visobert) (3 nhãn), fine-tune thành `Sirin2412/vietnomnom-sentiment-4c` (thêm MIX "trái chiều", private) | không công bố; nền ViSoBERT chỉ cho nghiên cứu |
 | Nhận diện món | `best.pt`, fine-tune từ [YOLO11m](https://docs.ultralytics.com/models/yolo11/) | AGPL-3.0 |
 | Phân loại ảnh bìa (offline) | [SigLIP2 ViT-gopt-16-384](https://huggingface.co/timm/ViT-gopt-16-SigLIP2-384) | Apache-2.0 |
@@ -125,7 +131,8 @@ Chạy ở máy thì chép `.env.example` thành `.env`. Trên HF Space thì đ�
 | `DB_NAME`, `COLLECTION_NAME`, `REVIEWS_COLLECTION` | | mặc định `VietNomNom` và tên collection hiện tại |
 | `PORT`, `HOST`, `CORS_ORIGINS` | | Space dùng cổng `7860` |
 | `ENABLE_SEMANTIC_SEARCH`, `ENABLE_SENTIMENT`, `ENABLE_YOLO` | | `false` để tắt từng model khi thiếu RAM |
-| `EMBEDDING_MODEL`, `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_PASSAGE_PREFIX`, `EMBEDDING_TRUST_REMOTE_CODE` | | đổi model embedding; e5 cần prefix "query: " / "passage: " |
+| `EMBEDDING_MODEL`, `EMBEDDING_QUERY_PREFIX`, `EMBEDDING_PASSAGE_PREFIX`, `EMBEDDING_TRUST_REMOTE_CODE` | | đổi model embedding; để trống prefix thì dùng mặc định của model (`config.py`) |
+| `EMBEDDING_COSINE_RANGE` | | `thấp,cao`: khoảng cosine được trải ra 0–1, cho model có cosine bị nén như e5 |
 | `GEMINI_API_KEY`, `LLM_MODEL`, `LLM_DAILY_CAP`, `LLM_CONFIDENCE_GATE`, `LLM_TIMEOUT_SECONDS` | | LLM parser dự phòng; không đặt key thì tắt hẳn |
 | `DATA_REFRESH_SECONDS`, `MAX_RESULTS`, `MAX_UPLOAD_MB`, `YOLO_MODEL_PATH` | | |
 
@@ -144,6 +151,10 @@ Lần chạy đầu sẽ tải model sentiment và embedding (khoảng 600 MB) n
 
 ```bash
 python test_ranking.py                 # self-check: bán kính, cache embedding, nhãn khen/chê, giờ mở cửa, bộ lọc
+python test_intent.py                  # self-check: hiểu câu (phủ định, giá, quận, gõ không dấu)
+python test_chat.py                    # self-check: hội thoại nối tiếp, khớp nguyên từ, mã lỗi HTTP; cần httpx
+python test_store.py                   # self-check: làm mới dữ liệu quán trong lúc vẫn phục vụ
+python test_api.py                     # chạy cả app với dữ liệu giả; cần thêm: pip install httpx
 python benchmark.py                    # đo tìm kiếm trên search_eval.json: nDCG@10, recall@10, MRR@10
 python build_qrels.py                  # dựng lại search_qrels.json (đáp án theo ID quán)
 ```
@@ -151,6 +162,26 @@ python build_qrels.py                  # dựng lại search_qrels.json (đáp �
 `qrels_to_grade.json` là file chấm tay: chỉ gồm những câu mà luật không tự chấm được, mỗi quán một dòng kèm quận,
 giá, điểm, giờ mở cửa và tỉ lệ review khen. Đổi `"grade": null` thành 0–3, rồi chạy `build_qrels.py` để gộp điểm vào
 `search_qrels.json`.
+
+### So sánh embedding
+
+Đo cả pipeline trên 5.506 quán, `W_SEMANTIC` = 1.5, không có LLM parser:
+
+| | Tắt embedding | MiniLM (mặc định cũ) | multilingual-e5-small (mặc định) |
+| --- | --- | --- | --- |
+| `ndcg@10_condensed` | 83.51 | 82.21 | 83.17 |
+| `ndcg@10_complete` | 85.01 | 85.52 | 86.48 |
+| `ndcg@10` (thô) | 83.51 | 73.23 | 76.70 |
+| `judged@10` | 98.25 | 83.57 | 86.90 |
+| Số ca đạt | 129/140 | 131/140 | 131/140 |
+| Món không quán nào có: số câu vẫn trả về quán | 2/46 | 16/46 | 16/46 |
+
+e5 nhỉnh hơn MiniLM khoảng 1 điểm ở cả hai chỉ số công bằng, cùng tốc độ và dung lượng, nhưng khoảng tin cậy 95% vẫn
+chứa 0, nên đây là cải thiện nhỏ chứ chưa phải kết luận chắc chắn. Muốn quay lại model cũ thì đặt
+`EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`; prefix và thang điểm tự đổi theo model.
+
+Đổi model thì cache tự encode lại toàn bộ quán ở lần chạy đầu: khoảng 77 giây cho cả hai model, đo trên máy tác giả
+với 2 luồng CPU, không phải trên Space.
 
 ## Tính khía cạnh review
 
