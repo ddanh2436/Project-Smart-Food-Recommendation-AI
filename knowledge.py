@@ -76,7 +76,9 @@ EN_VI_MAPPING: dict[str, str] = {
     "snack": "ăn vặt",
     # -- Hotpot & grill --
     "thai hotpot": "lẩu thái",
+    "thai hot pot": "lẩu thái",
     "hotpot": "lẩu",
+    "hot pot": "lẩu",
     "grilled": "nướng",
     "bbq": "nướng",
     "beefsteak": "bít tết",
@@ -112,6 +114,13 @@ EN_VI_MAPPING: dict[str, str] = {
     "dessert": "tráng miệng",
     "cake": "bánh ngọt",
     # -- Qualities --
+    # Aspects first: these are longer than "good" and "tasty", so they are
+    # translated whole before those turn into "ngon". Neither Vietnamese
+    # phrase for service or price says "tốt", which would sort by rating.
+    "good service": "phục vụ chu đáo",
+    "good value": "giá hợp lý",
+    "good view": "view đẹp",
+    "tasty food": "đồ ăn ngon",
     "delicious": "ngon",
     "yummy": "ngon",
     "tasty": "ngon",

@@ -37,9 +37,32 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _range(name: str, default: tuple[float, float] | None) -> tuple[float, float] | None:
+    try:
+        low, high = (float(part) for part in os.getenv(name, "").split(","))
+    except ValueError:
+        return default
+    return (low, high) if low < high else default
+
+
 def _csv(name: str, default: str) -> list[str]:
     raw = os.getenv(name, "").strip() or default
     return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+# What a model needs besides its name: query prefix, passage prefix, and the
+# cosines that count as 0 and 1. Keyed by model, so EMBEDDING_MODEL alone is
+# enough to switch, and no model is left with the settings of another.
+#
+# e5 packs every cosine into about 0.77-0.89, so unscaled any row at all scored
+# W_SEMANTIC * 0.8 and cleared MIN_CONTENT_SCORE in search.py. The range is the
+# straight line that puts the median and the 99th percentile of e5's cosines on
+# those of MiniLM, the model before it, which the weights and floors there were set with: 0.816 ->
+# 0.358 and 0.872 -> 0.681, over the 102 distinct texts search_eval.json embeds
+# x 5,506 restaurants. No relevance grade was read.
+_EMBEDDING_DEFAULTS = {
+    "intfloat/multilingual-e5-small": ("query: ", "passage: ", (0.754, 0.927)),
+}
 
 
 @dataclass(frozen=True)
@@ -61,13 +84,17 @@ class Settings:
         "SENTIMENT_MODEL", "5CD-AI/Vietnamese-Sentiment-visobert"
     ).strip()
     embedding_model: str = os.getenv(
-        "EMBEDDING_MODEL",
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        "EMBEDDING_MODEL", "intfloat/multilingual-e5-small"
     ).strip()
-    # e5 models want "query: " / "passage: "; MiniLM and bge-m3 want nothing.
-    # Not stripped: the trailing space is part of the prefix.
-    embedding_query_prefix: str = os.getenv("EMBEDDING_QUERY_PREFIX", "")
-    embedding_passage_prefix: str = os.getenv("EMBEDDING_PASSAGE_PREFIX", "")
+    _query, _passage, _cosines = _EMBEDDING_DEFAULTS.get(embedding_model, ("", "", None))
+    # Not stripped: the trailing space is part of the prefix. Blank means the
+    # model's own default, since an older .env lists both variables empty.
+    embedding_query_prefix: str = os.getenv("EMBEDDING_QUERY_PREFIX") or _query
+    embedding_passage_prefix: str = os.getenv("EMBEDDING_PASSAGE_PREFIX") or _passage
+    # None leaves the cosine as the model gives it.
+    embedding_cosine_range: tuple[float, float] | None = _range(
+        "EMBEDDING_COSINE_RANGE", _cosines
+    )
     # gte-multilingual ships its own model code; only enable for a model you trust.
     embedding_trust_remote_code: bool = _flag("EMBEDDING_TRUST_REMOTE_CODE", False)
     # Row vectors keyed by model and text, so a reload encodes only new rows.

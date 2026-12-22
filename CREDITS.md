@@ -8,7 +8,7 @@ khác, hãy đọc lại bản gốc qua link.
 
 | Model | Dùng để | Tác giả | License |
 | --- | --- | --- | --- |
-| [sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | embedding cho tìm kiếm ngữ nghĩa | UKP Lab, TU Darmstadt (Reimers & Gurevych) | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| [intfloat/multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | embedding cho tìm kiếm ngữ nghĩa | Microsoft (Wang et al., [arXiv 2402.05672](https://arxiv.org/abs/2402.05672)) | [MIT](https://opensource.org/license/mit) |
 | [5CD-AI/Vietnamese-Sentiment-visobert](https://huggingface.co/5CD-AI/Vietnamese-Sentiment-visobert) | cảm xúc review (POS / NEU / NEG) | 5CD-AI | **không công bố**; model nền chỉ cho nghiên cứu (xem dưới) |
 | `best.pt`, fine-tune từ [Ultralytics YOLO11m](https://docs.ultralytics.com/models/yolo11/) | nhận diện 5 món từ ảnh | Ultralytics; nhóm VietNomNom fine-tune | [AGPL-3.0](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) |
 | [Gemini API](https://ai.google.dev/gemini-api) (`llm_parser.py`, tuỳ chọn) | đọc các câu hỏi mà luật không hiểu | Google | [Gemini API Terms](https://ai.google.dev/gemini-api/terms); không phải mã nguồn mở, chỉ bật khi đặt `GEMINI_API_KEY`, sẽ được thay bằng parser cục bộ |
@@ -45,6 +45,7 @@ mà không mở mã nguồn thì cần [Ultralytics Enterprise License](https://
 | Model | Vai trò | License |
 | --- | --- | --- |
 | [google/gemma-4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it) (bản [QAT q4_0 GGUF](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf)) | sinh dữ liệu train, gán nhãn silver | [Apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license) |
+| [sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) | mốc so sánh embedding (mặc định cũ) | Apache-2.0 |
 | [AITeamVN/Vietnamese_Embedding_v2](https://huggingface.co/AITeamVN/Vietnamese_Embedding_v2) | ứng viên embedding (bge-m3 fine-tune tiếng Việt) | Apache-2.0 |
 | [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3) | ứng viên embedding | MIT |
 | [Qwen/Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | ứng viên embedding | Apache-2.0 |

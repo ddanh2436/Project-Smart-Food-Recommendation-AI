@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Offline self-checks for the radius fallback, the embedding cache and the
-review verdicts.
+"""Offline self-checks for the radius fallback, the embedding cache and score
+scale, the benchmark's condensed nDCG and the review verdicts.
 
 No server, database or model needed:  python test_ranking.py
 """
@@ -67,6 +67,38 @@ def check_embedding_cache() -> None:
         assert store._embedder.encoded == ["phở"]
 
 
+def check_cosine_scale() -> None:
+    from config import _EMBEDDING_DEFAULTS
+    from data_store import rescale_cosine
+
+    span = _EMBEDDING_DEFAULTS["intfloat/multilingual-e5-small"][2]
+    cosine = np.array([0.0, span[0], 0.80, 0.85, span[1], 1.0], dtype="float32")
+    scaled = rescale_cosine(cosine, span)
+    assert (np.diff(scaled) >= 0).all() and scaled[2] < scaled[3]
+    assert scaled[0] == 0 and scaled[-1] == 1  # clipped, not extrapolated
+    # A model without a range keeps its own cosines, negative ones included.
+    raw = np.array([-0.1, 0.5], dtype="float32")
+    assert rescale_cosine(raw, None) is raw
+    assert "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2" not in _EMBEDDING_DEFAULTS
+
+
+def check_condensed_ndcg() -> None:
+    from benchmark import condensed, ir_scores
+
+    pooled = {"complete": False, "judgments": [
+        {"id": "a", "grade": 3}, {"id": "b", "grade": 0}, {"id": "c", "grade": None},
+    ]}
+    # Unjudged places ("c" has no grade yet, "x" was never pooled) do not push
+    # a judged one down; a judged 0 still does.
+    assert condensed(["x", "c", "a", "b"], pooled) == ["a", "b"]
+    assert ir_scores(["x", "c", "a"], pooled)["ndcg"] < 1
+    assert ir_scores(condensed(["x", "c", "a"], pooled), pooled)["ndcg"] == 1
+    assert ir_scores(condensed(["b", "a"], pooled), pooled)["ndcg"] < 1
+    # On a complete query, missing from the judgments means judged 0.
+    complete = {**pooled, "complete": True}
+    assert condensed(["x", "a"], complete) == ["x", "a"]
+
+
 def check_verdict() -> None:
     from review_insights import verdict
 
@@ -123,6 +155,8 @@ if __name__ == "__main__":
     check_aspect_cutoff()
     check_radius()
     check_embedding_cache()
+    check_cosine_scale()
+    check_condensed_ndcg()
     check_verdict()
     check_time_and_party()
 

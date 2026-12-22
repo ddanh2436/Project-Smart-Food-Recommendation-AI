@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -36,11 +37,15 @@ import pandas as pd
 import knowledge as kb
 import text_utils as tu
 from config import settings
-from data_store import store
+from data_store import Snapshot, store
 from intent import Intent, parse_intent
 import llm_parser
 
 logger = logging.getLogger(__name__)
+
+# Ranking is CPU-bound Python, so requests doing it side by side only fight for
+# the interpreter: all of them finish later and /health is starved meanwhile.
+_rank_lock = threading.Lock()
 
 # Relevance weights. Name match dominates so that searching a restaurant by
 # name always surfaces it, whatever its rating.
@@ -243,15 +248,44 @@ def _location_mask(frame: pd.DataFrame, intent: Intent) -> pd.Series | None:
     return None
 
 
+# Written as one word in the data, so whole-word matching alone would miss them.
+COMPOUND_WORDS = {"steak": ["beefsteak"]}
+
+
+def _word_pattern(needles: list[str]) -> re.Pattern[str] | None:
+    """Matches any needle as whole words in normalised text; None for no needle.
+
+    As a plain substring "ốc" was found in "chính gốc" and "quốc" (119 of 261
+    hits), "âu" in "châu" (365 of 379) and "lươn" in "lương".
+    """
+    words = [tu.normalize(needle) for needle in needles]
+    words += [extra for word in words for extra in COMPOUND_WORDS.get(word, [])]
+    # Same as (?<!\w)word(?!\w), with the lookbehind after the first letter: a
+    # pattern that starts with a literal is scanned 3-6 times faster.
+    forms = [
+        rf"{re.escape(word[0])}(?<!\w.){re.escape(word[1:])}(?!\w)"
+        for word in words if word
+    ]
+    return re.compile("|".join(forms)) if forms else None
+
+
 def _tag_contains(frame: pd.DataFrame, needles: list[str]) -> pd.Series:
-    """True where any needle appears in the row's tags or name."""
-    if not needles:
+    """True where any needle appears, as whole words, in the tags or name."""
+    pattern = _word_pattern(needles)
+    if pattern is None:
         return pd.Series(True, index=frame.index)
-    blob = frame["tags_norm"] + " " + frame["name_norm"]
-    mask = pd.Series(False, index=frame.index)
-    for needle in needles:
-        mask |= blob.str.contains(tu.normalize(needle), regex=False, na=False)
-    return mask
+    # The bar keeps the last tag and the first word of the name from reading
+    # as one phrase.
+    blob = frame["tags_norm"] + " | " + frame["name_norm"]
+    return blob.str.contains(pattern, na=False)
+
+
+def _column_contains(frame: pd.DataFrame, column: str, needle: str) -> np.ndarray:
+    """The same whole-word test on one column, for scoring."""
+    pattern = _word_pattern([needle])
+    if pattern is None:
+        return np.zeros(len(frame), dtype=bool)
+    return frame[column].str.contains(pattern, na=False).to_numpy(dtype=bool)
 
 
 def _broaden(dish: str) -> list[str]:
@@ -349,9 +383,9 @@ def _is_open_at(hours: str, minutes_now: int) -> bool:
 
 
 def _relevance(
-    frame: pd.DataFrame, intent: Intent, dish_matched: bool = False
+    frame: pd.DataFrame, intent: Intent, snapshot: Snapshot, dish_matched: bool = False
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Blended relevance for every row.
+    """Blended relevance for every row of ``frame``, a part of ``snapshot``.
 
     Returns ``(total, content, semantic)``. ``content`` excludes the rating and
     proximity priors, so the caller can tell "this row actually matches the
@@ -371,14 +405,11 @@ def _relevance(
     #     projected onto the surviving rows (cheaper than re-vectorizing).
     query_text = intent.search_text
     if query_text:
-        full_frame_size = len(store.frame)
-        tfidf = store.tfidf_scores(query_text)
-        if len(tfidf) == full_frame_size:
-            scores += W_TFIDF * tfidf[positions].astype("float32")
-        semantic = store.semantic_scores(query_text)
-        if len(semantic) == full_frame_size:
-            semantic_part = W_SEMANTIC * semantic[positions].astype("float32")
-            scores += semantic_part
+        tfidf = snapshot.tfidf_scores(query_text)
+        scores += W_TFIDF * tfidf[positions].astype("float32")
+        semantic = snapshot.semantic_scores(query_text)
+        semantic_part = W_SEMANTIC * semantic[positions].astype("float32")
+        scores += semantic_part
 
     # --- name matching, the strongest signal for a named search
     name_query = tu.normalize(intent.raw_query)
@@ -397,24 +428,14 @@ def _relevance(
 
     # --- dish tags
     if intent.dishes:
-        tags = frame["tags_norm"].to_numpy()
-        names = frame["name_norm"].to_numpy()
         for dish in intent.dishes:
-            needle = tu.normalize(dish)
-            for i in range(size):
-                if needle and needle in tags[i]:
-                    scores[i] += W_DISH_TAG
-                if needle and needle in names[i]:
-                    scores[i] += W_DISH_IN_NAME
+            scores[_column_contains(frame, "tags_norm", dish)] += W_DISH_TAG
+            scores[_column_contains(frame, "name_norm", dish)] += W_DISH_IN_NAME
 
     # --- soft preferences
     if intent.adjectives:
-        tags = frame["tags_norm"].to_numpy()
         for adjective in intent.adjectives:
-            needle = tu.normalize(adjective)
-            for i in range(size):
-                if needle and needle in tags[i]:
-                    scores[i] += W_ADJECTIVE
+            scores[_column_contains(frame, "tags_norm", adjective)] += W_ADJECTIVE
 
     # Everything above is evidence that the row matches the query itself.
     content = scores.copy()
@@ -596,12 +617,9 @@ def _preference_boost(
     boost = np.zeros(len(frame), dtype="float32")
     if not prefs or frame.empty:
         return boost
-    tags = [tu.normalize(t) for t in (prefs.get("favorite_tags") or [])[:12] if t]
-    if tags:
-        blob = frame["tags_norm"].to_numpy()
-        for i, text in enumerate(blob):
-            hits = sum(1 for tag in tags if tag and tag in text)
-            boost[i] += min(W_PREFERENCE_TAG_MAX, W_PREFERENCE_TAG * hits)
+    for tag in (prefs.get("favorite_tags") or [])[:12]:
+        boost[_column_contains(frame, "tags_norm", tag)] += W_PREFERENCE_TAG
+    boost = np.minimum(boost, W_PREFERENCE_TAG_MAX)
     # The home city stands in for a location only when the query names no
     # place and the device sent none.
     city = HOME_CITY_NAMES.get(str(prefs.get("home_city") or ""))
@@ -627,26 +645,16 @@ def _names_contain(frame: pd.DataFrame, text: str) -> bool:
     return bool(mask is not None and mask.any())
 
 
-def search(
-    query: str,
-    user_gps: list[float] | None = None,
-    city_filter: str | None = None,
-    limit: int | None = None,
-    candidate_ids: list[str] | None = None,
-    prefs: dict | None = None,
-) -> SearchResult:
-    """Run the full filter-then-rank pipeline for ``query``.
-
-    ``prefs`` -- the signed-in diner's saved tastes and home city -- only nudge
-    the order; they never remove a result.
-    """
-    store.ensure_fresh()
-    frame = store.frame
-    has_gps = bool(user_gps and len(user_gps) == 2)
+def read_intent(
+    query: str, has_gps: bool = False, frame: pd.DataFrame | None = None
+) -> Intent:
+    """``query`` as search reads it: the rules, checked against the restaurant
+    names, then the language model for what they could not read."""
+    if frame is None:
+        frame = store.frame
     intent = parse_intent(query, has_gps=has_gps)
-
     if frame.empty:
-        return SearchResult(intent, frame, 0, [])
+        return intent
 
     # A concept inside a restaurant's name: "Cốm Phố Cổ Hàng Than" is a
     # place, not a request for the old quarter. When every word of a query of
@@ -665,9 +673,84 @@ def search(
         and not _names_contain(frame, intent.free_text)
     ):
         intent = llm_parser.refine(intent, query)
+    return intent
 
+
+def _soft_match_mask(
+    frame: pd.DataFrame, intent: Intent, content: np.ndarray, semantic: np.ndarray
+) -> np.ndarray:
+    """Rows showing something of what was asked, when no dish filtered them.
+
+    Preferences only rank, so for "quán lãng mạn" every place is a candidate.
+    Ordering all of them by price would answer "rẻ hơn" with the cheapest
+    places in the country, romantic or not.
+    """
+    mask = np.zeros(len(frame), dtype=bool)
+    if intent.adjectives:
+        mask |= _tag_contains(frame, intent.adjectives).to_numpy(dtype=bool)
+    for key in intent.aspects:
+        mask |= (
+            (frame[f"aspect_{key}_n"] >= ASPECT_MIN_MENTIONS)
+            & (frame[f"aspect_{key}"] >= 0.5)
+        ).to_numpy(dtype=bool)
+    if intent.free_text:
+        # The floors a search for unread words has to clear, applied per row.
+        mask |= (content >= MIN_CONTENT_SCORE) & (content - semantic >= MIN_LEXICAL_SCORE)
+    return mask
+
+
+def search(
+    query: str,
+    user_gps: list[float] | None = None,
+    city_filter: str | None = None,
+    limit: int | None = None,
+    candidate_ids: list[str] | None = None,
+    prefs: dict | None = None,
+    intent: Intent | None = None,
+) -> SearchResult:
+    """Run the full filter-then-rank pipeline for ``query``.
+
+    ``prefs`` -- the signed-in diner's saved tastes and home city -- only nudge
+    the order; they never remove a result.
+
+    ``intent`` -- an intent the caller already built, such as a chat follow-up
+    merged with the turns before it. Searched as given; ``query`` is not read.
+    """
+    store.ensure_fresh()
+    # One snapshot throughout: a refresh may swap the store's at any moment.
+    snapshot = store.snapshot
+    frame = snapshot.frame
+    has_gps = bool(user_gps and len(user_gps) == 2)
+    intent_given = intent is not None
+    if intent is None:
+        intent = read_intent(query, has_gps, frame)
+
+    if frame.empty:
+        return SearchResult(intent, frame, 0, [])
+
+    # Not around read_intent, which may wait seconds for the language model.
+    with _rank_lock:
+        return _filter_and_rank(
+            snapshot, query, intent, intent_given, user_gps if has_gps else None,
+            city_filter, limit, candidate_ids, prefs,
+        )
+
+
+def _filter_and_rank(
+    snapshot: Snapshot,
+    query: str,
+    intent: Intent,
+    intent_given: bool,
+    user_gps: list[float] | None,
+    city_filter: str | None,
+    limit: int | None,
+    candidate_ids: list[str] | None,
+    prefs: dict | None,
+) -> SearchResult:
+    frame = snapshot.frame
+    has_gps = user_gps is not None
     working = frame.copy()
-    working["distance_km"] = _distance_column(working, user_gps if has_gps else None)
+    working["distance_km"] = _distance_column(working, user_gps)
     relaxed: list[str] = []
 
     # An explicit candidate list from the caller wins over everything.
@@ -763,7 +846,7 @@ def search(
 
     # --- 2. rank ---------------------------------------------------------
     total_scores, content_scores, semantic_scores = _relevance(
-        working, intent, dish_matched
+        working, intent, snapshot, dish_matched
     )
     total_scores = total_scores + _preference_boost(working, intent, prefs, has_gps)
     working = working.assign(relevance=total_scores)
@@ -797,11 +880,21 @@ def search(
                 return SearchResult(intent, working.iloc[0:0], 0, relaxed)
         if dish_unmatched:
             # Some rows do carry query evidence: keep only those, so a search
-            # for coffee never answers with the district's best pizza.
-            keep = content_scores >= MIN_CONTENT_SCORE
+            # for coffee never answers with the district's best pizza. The
+            # embedding alone cleared the first floor, hence the second one.
+            keep = (content_scores >= MIN_CONTENT_SCORE) & (
+                content_scores - semantic_scores >= MIN_LEXICAL_SCORE
+            )
             working = working[keep]
             if working.empty:
                 return SearchResult(intent, working, 0, relaxed)
+
+    if intent_given and not intent.dishes and intent.sort_by != "relevance":
+        soft = _soft_match_mask(working, intent, content_scores, semantic_scores)
+        # A name found nowhere stays not found; "rẻ hơn" does not change that.
+        if soft.any() or (intent.name_like and not intent.has_constraints):
+            working = working[soft]
+            total_before_ranking = len(working)
 
     working = _order(working, intent)
     working = _diversify(working, intent)
@@ -829,10 +922,11 @@ def explain(row: Any, intent: Intent | None) -> list[dict]:
         return []
 
     reasons: list[dict] = []
-    folded_tags = tu.fold(str(row.get("tags", "")))
+    text = tu.normalize(f"{row.get('tags', '')} | {row.get('name', '')}")
 
     for dish in intent.dishes:
-        if tu.fold(dish) in folded_tags or tu.fold(dish) in tu.fold(str(row.get("name", ""))):
+        pattern = _word_pattern([dish])
+        if pattern and pattern.search(text):
             reasons.append({"kind": "dish", "value": dish})
             break
 
